@@ -1,0 +1,31 @@
+[
+  {
+    "id": "article-manual",
+    "name": "公众号招聘文章",
+    "mode": "browse",
+    "url": "https://mp.weixin.qq.com/",
+    "domains": [
+      "mp.weixin.qq.com"
+    ],
+    "importOnly": true,
+    "article": true
+  },
+  {
+    "id": "mini-share-manual",
+    "name": "小程序招聘分享",
+    "mode": "browse",
+    "url": "https://wxaurl.cn/",
+    "domains": [
+      "wxaurl.cn",
+      "wxmpurl.cn"
+    ],
+    "importOnly": true,
+    "parameters": {
+      "title": "title",
+      "company": "company",
+      "location": "city",
+      "salary": "salary",
+      "externalId": "jobId"
+    }
+  }
+]

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src &apos;self&apos;; script-src &apos;self&apos;; style-src &apos;self&apos; &apos;unsafe-inline&apos;; img-src &apos;self&apos; blob: data:; worker-src &apos;self&apos; blob:; connect-src &apos;self&apos;; object-src &apos;none&apos;; base-uri &apos;none&apos;; form-action &apos;none&apos;">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="职途职达，本机求职工作台">
+  <title>职途职达 · 求职工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#jobs" aria-label="职途职达首页">
+      <span class="brand-mark" data-icon="radar"></span>
+      <span><strong>职途职达</strong><small>CAREER RADAR</small></span>
+    </a>
+    <nav aria-label="工作台">
+      <a href="#jobs" data-page="jobs"><i data-icon="grid"></i>岗位匹配</a>
+      <a href="#tracker" data-page="tracker"><i data-icon="flag"></i>投递跟进<span id="nav-due" hidden></span></a>
+      <a href="#sources" data-page="sources"><i data-icon="layers"></i>来源与账号</a>
+      <a href="#tasks" data-page="tasks"><i data-icon="clock"></i>定时任务</a>
+      <a href="#models" data-page="models"><i data-icon="spark"></i>AI 模型</a>
+    </nav>
+    <div class="sidebar-foot"><i data-icon="lock"></i><span>本机工作台</span><span class="live-dot"></span></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <span class="breadcrumb"><span>工作台</span><i data-icon="chevron"></i><strong id="breadcrumb">岗位匹配</strong></span>
+      <time id="local-date" title="北京时间"></time>
+    </header>
+    <main id="main" tabindex="-1"><p class="boot">正在打开工作台…</p></main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-top"><h2 id="dialog-title"></h2><button class="icon-button" id="close-dialog" type="button" aria-label="关闭" data-icon="close"></button></div>
+    <p id="dialog-toast" role="status" aria-live="polite" hidden></p>
+    <div id="dialog-content"></div>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

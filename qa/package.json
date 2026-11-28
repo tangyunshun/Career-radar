@@ -1,0 +1,6 @@
+{
+  "name": "career-radar-desktop-qa",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs"
+}

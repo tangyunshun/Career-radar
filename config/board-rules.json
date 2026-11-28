@@ -1,0 +1,59 @@
+[
+  {
+    "hosts": [
+      "job-boards.greenhouse.io",
+      "boards.greenhouse.io"
+    ],
+    "type": "greenhouse",
+    "idPrefix": "greenhouse:",
+    "board": "https://job-boards.greenhouse.io/{slug}",
+    "endpoint": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+  },
+  {
+    "hosts": [
+      "job-boards.eu.greenhouse.io",
+      "boards.eu.greenhouse.io"
+    ],
+    "type": "greenhouse",
+    "idPrefix": "greenhouse-eu:",
+    "board": "https://job-boards.eu.greenhouse.io/{slug}",
+    "endpoint": "https://boards-api.eu.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+  },
+  {
+    "hosts": [
+      "jobs.ashbyhq.com"
+    ],
+    "type": "ashby",
+    "idPrefix": "ashby:",
+    "board": "https://jobs.ashbyhq.com/{slug}",
+    "endpoint": "https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true"
+  },
+  {
+    "hosts": [
+      "jobs.lever.co"
+    ],
+    "type": "lever",
+    "idPrefix": "lever:",
+    "board": "https://jobs.lever.co/{slug}",
+    "endpoint": "https://api.lever.co/v0/postings/{slug}?mode=json"
+  },
+  {
+    "hosts": [
+      "jobs.eu.lever.co"
+    ],
+    "type": "lever",
+    "idPrefix": "lever-eu:",
+    "board": "https://jobs.eu.lever.co/{slug}",
+    "endpoint": "https://api.eu.lever.co/v0/postings/{slug}?mode=json"
+  },
+  {
+    "hosts": [
+      "jobs.smartrecruiters.com",
+      "careers.smartrecruiters.com"
+    ],
+    "type": "smartrecruiters",
+    "idPrefix": "smartrecruiters:",
+    "board": "https://careers.smartrecruiters.com/{slug}",
+    "endpoint": "https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+  }
+]

@@ -1,0 +1,177 @@
+[
+  {
+    "id": "boss",
+    "name": "BOSS 直聘",
+    "url": "https://www.zhipin.com/zhaopin/",
+    "domains": [
+      "zhipin.com",
+      "bosszhipin.com"
+    ],
+    "detailPattern": "^\\/job_detail\\/[^/]+\\.html$",
+    "detailPathIdentity": true,
+    "verificationPath": "^/web/passport/zp/security\\.html$",
+    "contactViaDetail": true,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": ".job-card-box, .job-card-wrapper, .job-list-item, .job-card-list > li, li.job-card-body, article[data-jobid], [class*=\"job-card\"]",
+      "title": ".job-name, .job-title, [class*=\"job-name\"], [itemprop=\"title\"]",
+      "company": ".job-card-footer .boss-name, .job-card-footer .company-name, .company-text .name, .company-name, .company-title, [class*=\"company-name\"], [class*=\"boss-name\"], a[href*=\"/gongsi/\"], [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area .job-area-name, .job-area, .job-location, [class*=\"job-area\"], [class*=\"work-location\"], [class*=\"location\"], [itemprop=\"jobLocation\"], .job-card-footer .company-location",
+      "salary": ".salary, .job-salary, [itemprop=\"baseSalary\"]",
+      "description": ".job-card-content .job-description, .job-card-content .job-desc, .job-card-desc, .job-desc, .job-description, [itemprop=\"description\"]",
+      "detailTitle": ".job-banner h1, .job-banner .name, .job-detail h1, main h1",
+      "detailCompany": ".job-detail-company .company-name, .sider-company a.company-info, .sider-company .company-name, .company-info .name, .company-info a[href*=\"/gongsi/\"], .job-detail-company a.company-info, [class*=\"company-name\"]",
+      "detailLocation": ".job-banner .text-city, .job-address .job-address-desc, .job-banner .job-location, .job-address, [class*=\"location\"]",
+      "detailSalary": ".job-banner .salary, .job-banner .job-salary",
+      "detailDescription": ".job-detail-section .job-sec-text, .job-detail-section .job-desc, .job-sec .text, .job-detail .job-description, [class*=\"job-sec-text\"], [class*=\"job-desc\"]",
+      "tags": ".tag-list li, .job-card-label li",
+      "detailTags": ".job-banner .text-experiences, .job-banner .text-degree, .job-banner .tag-list li",
+      "link": "a[href*=\"/job_detail/\"]"
+    }
+  },
+  {
+    "id": "lagou",
+    "name": "拉勾",
+    "titleAliases": ["拉勾招聘", "拉勾网"],
+    "url": "https://www.lagou.com/",
+    "domains": [
+      "lagou.com"
+    ],
+    "detailPattern": "^\\/(?:wn\\/)?jobs\\/\\d+\\.html$",
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"], [class*=\"job-card\"], [class*=\"position-item\"], a.list-item[href*=\"/jobs/\"], a.job-link[href*=\"/jobs/\"]",
+      "title": ".job-name, .job-title, .position-name, [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, [class*=\"company-name\"], [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area, .job-location, [class*=\"city\"], [itemprop=\"jobLocation\"]",
+      "salary": ".salary, .job-salary, [class*=\"salary\"], [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, .job-detail, [itemprop=\"description\"]",
+      "tags": "[class*=\"job-tag\"] span, [class*=\"position-label\"] span",
+      "link": "a[href]"
+    }
+  },
+  {
+    "id": "51job",
+    "name": "前程无忧",
+    "url": "https://we.51job.com/",
+    "domains": [
+      "51job.com"
+    ],
+    "detailPattern": "^(?:\\/[\\w-]+\\/\\d+\\.html|\\/pc\\/search\\/jobdetail)(?:\\/|$)",
+    "detailQueryRequiredPath": "^/pc/search/jobdetail/?$",
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"], .joblist-item, .job-card, .j_joblist .e, div.e[name=\"check_div\"]",
+      "title": ".job-name, .job-title, .jname, [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, .cname, .catn, [itemprop=\"hiringOrganization\"], .er > a",
+      "location": ".job-area, .job-location, .job-city, [itemprop=\"jobLocation\"], .info .d",
+      "salary": ".salary, .job-salary, .sal, [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, .job_msg, .bmsg.job_msg, [itemprop=\"description\"]",
+      "tags": ".joblist-item .tag, .job-card .tag, .j_joblist .d .at",
+      "detailTags": ".job-attribute span, .job-detail .tag",
+      "link": "a[href]"
+    }
+  },
+  {
+    "id": "zhaopin",
+    "name": "智联招聘",
+    "url": "https://www.zhaopin.com/",
+    "domains": [
+      "zhaopin.com"
+    ],
+    "detailPattern": "^\\/(?:jobdetail\\/[\\w-]+|CC[A-Z]?\\d+J\\d+)\\.htm$",
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"], .joblist-box__item, .job-card, [class*=\"positionlist__item\"]",
+      "title": ".job-name, .job-title, [class*=\"position__name\"], [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, [class*=\"company__name\"], [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area, .job-location, [class*=\"position__city\"], [itemprop=\"jobLocation\"]",
+      "salary": ".salary, .job-salary, [class*=\"position__salary\"], [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, .describtion__detail-content, .description__detail-content, [itemprop=\"description\"]",
+      "detailTitle": ".summary-planes__title",
+      "detailSalary": ".summary-planes__salary",
+      "detailDescription": ".describtion-card__detail-content",
+      "tags": "[class*=\"position__info\"] span, [class*=\"position__tag\"] span",
+      "detailTags": ".summary-plane__info li, .summary-plane__info span, .summary-planes__info li, .summary-planes__info span",
+      "link": "a[href]"
+    }
+  },
+  {
+    "id": "jobonline",
+    "name": "就业在线",
+    "url": "https://www.jobonline.cn/",
+    "domains": [
+      "jobonline.cn"
+    ],
+    "detailPattern": "(?:job|position|recruit)[\\w/-]*detail|/(?:jobs?|position)/\\d+",
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"]",
+      "title": ".job-name, .job-title, [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area, .job-location, [itemprop=\"jobLocation\"]",
+      "salary": ".salary, .job-salary, [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, [itemprop=\"description\"]",
+      "link": "a[href]"
+    }
+  },
+  {
+    "id": "xian-public",
+    "name": "西安公共招聘网",
+    "url": "https://cnxajob.xars12333.cn/",
+    "domains": [
+      "cnxajob.xars12333.cn"
+    ],
+    "detailPattern": "(?:job|position|recruit)[\\w/-]*detail|/(?:jobs?|position)/\\d+",
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"]",
+      "title": ".job-name, .job-title, [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area, .job-location, [itemprop=\"jobLocation\"]",
+      "salary": ".salary, .job-salary, [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, [itemprop=\"description\"]",
+      "link": "a[href]"
+    }
+  },
+  {
+    "id": "xian-talent",
+    "name": "西安人才网",
+    "url": "https://www.xianrcw.com/",
+    "domains": [
+      "xianrcw.com"
+    ],
+    "detailPattern": "^\\/job\\d+\\.shtml$",
+    "detailPathIdentity": true,
+    "contactViaDetail": false,
+    "mode": "browse",
+    "loginCookie": "",
+    "dom": {
+      "card": "article, li, [role=\"listitem\"]",
+      "title": ".job-name, .job-title, [itemprop=\"title\"]",
+      "company": ".company-name, .company-title, [itemprop=\"hiringOrganization\"]",
+      "location": ".job-area, .job-location, [itemprop=\"jobLocation\"]",
+      "salary": ".salary, .job-salary, [itemprop=\"baseSalary\"]",
+      "description": ".job-desc, .job-description, [itemprop=\"description\"]",
+      "detailTitle": ".zwjbnr .zwm > span",
+      "detailCompany": ".zwjbnr .gsmc #comName, .zwjbnr .gsmc > a",
+      "detailLocation": ".zwjbnr .jbyq > span:has(> img[src*=\"dw_xq\"]), .gzddCon > span",
+      "detailSalary": ".zwjbnr .jbyq .jiage",
+      "detailExperience": ".zwjbnr .jbyq > span:has(> img[src*=\"gzjy\"])",
+      "detailEducation": ".zwjbnr .jbyq > span:has(> img[src*=\"xueli\"])",
+      "detailDescription": ".zwmsCon",
+      "link": "a[href]"
+    }
+  }
+]

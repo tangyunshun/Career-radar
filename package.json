@@ -1,0 +1,29 @@
+{
+  "name": "career-radar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "description": "职途职达 · 本机求职工作台",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "desktop": "electron .",
+    "test": "node --test",
+    "verify:desktop": "node qa/run.mjs --check-public-source",
+    "export:mysql": "node desktop/export-mysql.mjs",
+    "setup:mysql": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/setup-mysql.ps1",
+    "check:mysql": "node desktop/check-mysql.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "0.1.96",
+    "mysql2": "3.24.6",
+    "parse5": "8.0.1",
+    "sql.js": "1.17.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0"
+  }
+}

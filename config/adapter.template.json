@@ -1,0 +1,59 @@
+{
+  "id": "authorized-example",
+  "name": "授权来源示例",
+  "mode": "authorized",
+  "url": "https://jobs.example.org/",
+  "domains": [
+    "jobs.example.org",
+    "apply.example.org"
+  ],
+  "loginUrl": "https://jobs.example.org/sign-in",
+  "loginStatusUrl": "https://jobs.example.org/",
+  "loginCookie": "session",
+  "permissionUrl": "https://jobs.example.org/data-use",
+  "startUrl": "https://jobs.example.org/openings",
+  "search": {
+    "title": "q",
+    "city": "city"
+  },
+  "detailPattern": "^/openings/[^/]+$",
+  "maxPages": 4,
+  "verification": [
+    "[data-human-verification]"
+  ],
+  "network": {
+    "url": "https://jobs.example.org/api/openings",
+    "items": "data.openings",
+    "nextField": "data.nextPage",
+    "fields": {
+      "externalId": "id",
+      "title": "name",
+      "company": "employer.name",
+      "location": "city",
+      "salary": "salary.label",
+      "url": "detailUrl",
+      "applyUrl": "applicationUrl",
+      "description": "description"
+    }
+  },
+  "dom": {
+    "card": "[data-opening]",
+    "link": "a[data-detail]",
+    "title": "[data-title]",
+    "company": "[data-company]",
+    "location": "[data-city]",
+    "salary": "[data-salary]",
+    "description": "[data-description]",
+    "apply": "a[data-apply]",
+    "contact": "a[data-contact]",
+    "next": "a[rel=next]"
+  },
+  "article": true,
+  "parameters": {
+    "title": "title",
+    "company": "company",
+    "location": "city",
+    "url": "job",
+    "applyUrl": "apply"
+  }
+}
