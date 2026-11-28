@@ -29,6 +29,18 @@ export function officeArchive(parts) {
   return Buffer.concat([...files,...directory,end]);
 }
 
+export function wordResumeFixture() {
+  const lines = ['个人简历', '姓名：测试候选人', '职业技能', 'SQL 数据分析', '工作经历',
+    '2021.01–2024.12：示例科技有限公司', '研发部 数据分析师', '工作职责：编制经营报表',
+    '工作成果：将报表耗时降低 30%', '求职意向', '目标岗位：数据分析师', '工作地点：上海市浦东新区'];
+  const body = lines.map(text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`).join('');
+  return officeArchive({
+    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+    '_rels/.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+    'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
+  });
+}
+
 export function slidesResumeFixture() {
   const p=text=>`<a:p><a:r><a:t>${text}</a:t></a:r></a:p>`;
   const row=(...cells)=>`<a:tr>${cells.map(text=>`<a:tc><a:txBody>${p(text)}</a:txBody></a:tc>`).join('')}</a:tr>`;

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile, unlink, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { openData } from '../lib/json-data.mjs';
+import { clearResumeFiles } from './resume-files.mjs';
 
 export function dataDirectoryId(directory) {
   return createHash('sha256').update(resolve(directory).toLowerCase()).digest('hex');
@@ -64,6 +65,7 @@ export async function applyPendingReset(directory, marker, session, {
   try { store.reset(); } finally { store.close?.(); }
   const previous=join(directory,'career-store.json');
   if(databasePath!==previous && existsSync(previous))openData(previous).reset();
+  clearResumeFiles(directory);
   await unlink(marker);
   return true;
 }

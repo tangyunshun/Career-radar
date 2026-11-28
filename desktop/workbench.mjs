@@ -98,7 +98,8 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     const automatic=raw==='已检测到登录凭据' || raw==='本次登录已确认';
     const state=automatic?raw:confirmedAt && !rule.loginCookie?'登录已手动确认':raw;
     return {id,name,url,domains,mode,state,confirmedAt:confirmedAt||null,canLogin,authenticated:automatic || Boolean(confirmedAt && !rule.loginCookie),
-      windowOpen:openedSources.has(id),canPasteLink:!rule.importOnly&&Boolean(rule.detailPattern),jobCount:counts[id]||0,
+      windowOpen:openedSources.has(id),loginPending:openedSources.get(id)?.loginPending===true,
+      canPasteLink:!rule.importOnly&&Boolean(rule.detailPattern),jobCount:counts[id]||0,
       article:rule.article===true,mini:Boolean(rule.parameters),importOnly:rule.importOnly===true,custom:!defaultRules.some(item=>item.id===id),
       permissionUrl:mode==='authorized'?rule.permissionUrl:''};
   }));
@@ -133,6 +134,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     await sessions.flush(rule);
     const at=new Date().toISOString();
     store.putSetting(loginKey(id),{at});
+    entry.loginPending=false;
     notify('account-updated',{id,confirmed:true});
     return {id,at};
   }
@@ -157,7 +159,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
           } : rule.mode==='browse' ? async window=>{
             watcher=await watchPageJson(window,null); track(window);
           } : undefined);
-          const opened={rule,win,watcher,initial};
+          const opened={rule,win,watcher,initial,loginPending:login};
           openedSources.set(id,opened);
           win.on('focus',()=>{current=opened;});
           win.once('closed',()=>{
@@ -176,6 +178,10 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     }
     if(justOpened!==initial && (url || login && rule.loginUrl)) {
       if(entry.win.webContents.getURL()!==initial) await entry.win.loadURL(initial);
+    }
+    if(login && !entry.loginPending) {
+      entry.loginPending=true;
+      notify('account-updated',{id});
     }
     current=entry;
     store.putSetting('browse:last', id);

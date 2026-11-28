@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 function listen(channel,callback) {
   const listener=(_event,data)=>callback(data);
   ipcRenderer.on(channel,listener);
@@ -14,7 +14,11 @@ const invoke = (channel, ...args) => ipcRenderer.invoke(channel, ...args).catch(
 const request=(name,body)=>invoke('career:request',name,body);
 contextBridge.exposeInMainWorld('careerDesktop',{
   request, capture:()=>invoke('career:capture'),saveClip:payload=>invoke('career:save-clip',payload),
-  openResumeFile:file=>invoke('career:open-resume',webUtils.getPathForFile(file)),
+  openResumeFile:file=>invoke('career:open-resume',file),
+  resumeLinkInfo:id=>invoke('career:resume-link-info',id),
+  readResumeLink:id=>invoke('career:read-resume-link',id),
+  openResumeLink:id=>invoke('career:open-resume-link',id),
+  saveResumeLink:(id,file)=>invoke('career:save-resume-link',id,file),
   openBrowser:url=>invoke('career:open-url',url),onClip:cb=>listen('career:clip',cb),onNotice:cb=>listen('career:notice',cb),
   onTasks:cb=>listen('tasks-updated',cb),onAccounts:cb=>listen('account-updated',cb),onJobs:cb=>listen('jobs-updated',cb),
   onTaskAttention:cb=>listen('task-attention',cb),

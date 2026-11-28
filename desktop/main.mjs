@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, safeStorage, session, shell } from 'electron';
-import { resolve, dirname, extname, isAbsolute, join } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { existsSync, mkdirSync, copyFileSync, readFileSync, statSync, writeFileSync, constants } from 'node:fs';
+import { existsSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import defaults from '../config/platforms.json' with {type:'json'};
@@ -13,6 +13,7 @@ import { importJsonStore, prepareSqlite } from '../lib/sqlite-data.mjs';
 import { openMysql } from '../lib/mysql-data.mjs';
 import { mysqlDatabase } from '../lib/mysql-schema.mjs';
 import { readMysqlConfig } from './mysql-config.mjs';
+import { resumeFiles } from './resume-files.mjs';
 import { webUrl } from '../lib/text.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -53,6 +54,10 @@ else {
     if(stopped || !service)return;
     event.preventDefault();
     if(closing)return;
+    if(workbench && !workbench.isDestroyed()) {
+      workbench.close();
+      return;
+    }
     closing=true;
     void service.close().catch(error=>console.error(error.message)).then(()=>accounts.close())
       .catch(error=>console.error(error.message)).finally(()=>{stopped=true;app.quit();});
@@ -129,13 +134,13 @@ async function startWorkbench() {
     });
     handle('career:capture',()=>service.capture());
     handle('career:save-clip',payload=>service.saveClip(payload));
-    handle('career:open-resume',async file=>{
-      if(typeof file!=='string' || !isAbsolute(file) || !['.docx','.xlsx','.csv','.tsv','.pptx','.pdf','.png','.jpg','.jpeg','.webp','.bmp','.txt','.md'].includes(extname(file).toLowerCase()) ||
-         !statSync(file,{throwIfNoEntry:false})?.isFile()) throw new Error('无法打开原件，请重新选择简历文件。');
-      const problem=await shell.openPath(file);
-      if(problem)throw new Error('未能打开原件。请确认 Windows 已为此文件类型设置默认应用。');
-      return true;
-    });
+    const originals = resumeFiles(directory, file => shell.openPath(file));
+    handle('career:open-resume', originals.openUpload);
+    handle('career:open-resume-link', originals.openLinked);
+    handle('career:resume-link-info', originals.info);
+    handle('career:read-resume-link', originals.read);
+    handle('career:save-resume-link', originals.remember);
+    app.once('will-quit', () => originals.close());
     handle('career:diagnostics',()=>({
       ...service.diagnostics(),sourceWindows:accounts.openWindowCount(),
       processes:app.getAppMetrics().map(({pid,type,memory})=>({pid,type,memory})),
@@ -152,6 +157,14 @@ async function startWorkbench() {
     workbench=new BrowserWindow({width:1400,height:920,minWidth:720,minHeight:500,autoHideMenuBar:true,
       webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:resolve(root,'desktop/preload.cjs')}});
     workbench.webContents.on('will-navigate',(event,url)=>{if((event.url??url).split('#')[0]!==origin)event.preventDefault();});
+    workbench.webContents.on('will-prevent-unload', event => {
+      const choice = dialog.showMessageBoxSync(workbench, {
+        type: 'warning', title: '求职资料尚未保存', message: '求职资料尚未保存。',
+        detail: '返回工作台保存，或放弃本次修改后关闭。',
+        buttons: ['返回保存', '放弃修改并关闭'], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (choice === 1) event.preventDefault();
+    });
     workbench.webContents.setWindowOpenHandler(({url})=>{if(webUrl(url))void external(url).catch(()=>{});return {action:'deny'};});
     workbench.on('closed',()=>{workbench=null;app.quit();});
     await workbench.loadURL(origin);
