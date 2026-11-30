@@ -157,14 +157,6 @@ async function startWorkbench() {
     workbench=new BrowserWindow({width:1400,height:920,minWidth:720,minHeight:500,autoHideMenuBar:true,
       webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:resolve(root,'desktop/preload.cjs')}});
     workbench.webContents.on('will-navigate',(event,url)=>{if((event.url??url).split('#')[0]!==origin)event.preventDefault();});
-    workbench.webContents.on('will-prevent-unload', event => {
-      const choice = dialog.showMessageBoxSync(workbench, {
-        type: 'warning', title: '求职资料尚未保存', message: '求职资料尚未保存。',
-        detail: '返回工作台保存，或放弃本次修改后关闭。',
-        buttons: ['返回保存', '放弃修改并关闭'], defaultId: 0, cancelId: 0, noLink: true,
-      });
-      if (choice === 1) event.preventDefault();
-    });
     workbench.webContents.setWindowOpenHandler(({url})=>{if(webUrl(url))void external(url).catch(()=>{});return {action:'deny'};});
     workbench.on('closed',()=>{workbench=null;app.quit();});
     await workbench.loadURL(origin);

@@ -46,7 +46,8 @@ export function createModelSettings(store, vault, environment = process.env) {
     }
     const {id:provider,endpoint,api,label,outputFormat,tokenLimit,protocolName,exactEndpoint,catalog} = connection;
     store.transaction(()=>{
-      store.putSetting(setting,{model,provider,sealed,api,...(provider==='custom'&&{endpoint,label,outputFormat,tokenLimit,protocolName,exactEndpoint,catalog})});
+      store.putSetting(setting,{model,provider,sealed,api,outputFormat,
+        ...(provider==='custom'&&{endpoint,label,tokenLimit,protocolName,exactEndpoint,catalog})});
       store.putSetting('modelProbe',null);
       store.putSetting(activeProfileSetting,'');
     });
@@ -84,9 +85,9 @@ export function createModelSettings(store, vault, environment = process.env) {
     const existing = profileId ? profileEntry(profileId) : null;
     if (!existing && profileList().length >= maxProfiles) throw new Error('最多可保存 '+maxProfiles+' 份模型配置，请先删除不用的。');
     const sealed = await sealKey(key, connection, existing);
-    const config = { model, provider: connection.id, sealed, api: connection.api,
-      ...(connection.id === 'custom' && { endpoint: connection.endpoint, label: connection.label, outputFormat: connection.outputFormat,
-        tokenLimit: connection.tokenLimit, protocolName: connection.protocolName, exactEndpoint: connection.exactEndpoint, catalog: connection.catalog || '' }) };
+    const config = { model, provider: connection.id, sealed, api: connection.api, outputFormat: connection.outputFormat,
+      ...(connection.id === 'custom' && { endpoint: connection.endpoint, label: connection.label, tokenLimit: connection.tokenLimit,
+        protocolName: connection.protocolName, exactEndpoint: connection.exactEndpoint, catalog: connection.catalog || '' }) };
     const entry = { id: existing?.id ?? randomUUID(), name: connection.name, savedAt: new Date().toISOString(), enabled: false, config };
     const wasActive = Boolean(existing) && activeProfileId() === entry.id;
     // 首次保存（当前没有启用的模型）或编辑使用中的模型时，保存即生效。

@@ -16,10 +16,31 @@ import { createModelSettings, maskedModelKey, modelLookupKey, sameModelDestinati
 import { parseArticle } from '../lib/article.mjs';
 import { startScheduler } from '../lib/scheduler.mjs';
 import { createSchedules } from '../lib/schedules.mjs';
+import { portalQueries, searchPortals } from '../lib/portal-search.mjs';
 import { validateAdapter, completePageRows, detectVerification, extractPage, jobDetailUrl, mergePageRows, miniature, normalizedPageRows, pageJobKey, permitted, watchPageJson } from '../lib/adapter.mjs';
 import { xlsx } from '../lib/xlsx.mjs';
 import { webUrl } from '../lib/text.mjs';
 import adapterTemplate from '../config/adapter.template.json' with {type:'json'};
+
+const resumeParsedFields = ['personName','birthDate','residence','gender','personalAge','phone','email','socialAccounts',
+  'currentRole','educationDetails','education','skills','skillLines','capabilities','resumeAchievements','resumeIntent',
+  'resumeSections','workHistory','careerSummary','projectExperience','years','yearsSource','experienceDetails',
+  'minSalary','maxSalary','resumeSource'];
+
+function legacyResumeFingerprint(record) {
+  const name = String(record?.name ?? '').toLowerCase().trim();
+  const size = Number(record?.size) || 0;
+  const text = String(record?.sourceText ?? '').slice(0, 100000);
+  return createHash('sha256').update(name + '|' + size + '|' + text).digest('hex').slice(0, 32);
+}
+function resumeTime(record) {
+  return Date.parse(record?.createdAt || record?.updatedAt || 0) || 0;
+}
+function clearResumeParsed(profile) {
+  const cleared = { ...profile };
+  for (const key of resumeParsedFields) cleared[key] = '';
+  return cleared;
+}
 
 export function workbenchService({ path, openDatabase, sessions, dialog, notify, openExternal, defaultRules, presetRules = [], onBrowse, onHandover, modelRequest, vault }) {
   const store=openStore(path,openDatabase);
@@ -29,26 +50,71 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
   const ruleFor=id=>{ const rule=portals.find(r=>r.id===id); if(!rule) throw new Error('请选择来源。'); return rule; };
   const modelSettings=createModelSettings(store,vault);
   let ai,ranking,rankOff,modelConfig,modelChange;
-  let rankingRevision=0;
+  let rankingRevision=0, quotaSwitchPromise=null;
   const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const consentKey=()=>modelConfig.consentKey;
-  function configureModel({key,model,source,connection,issue}) {
+  function modelIdentity(model,connection) {
     const destination=connection?.id==='custom'?`custom:${hash(connection.endpoint)}`:connection?.id;
     const target=connection?hash([destination,model,connection.api,connection.outputFormat,connection.tokenLimit]):'';
     const provider=connection?.name||'';
     const recipient=connection?.id==='custom' && provider!==new URL(connection.endpoint).host
       ? `${provider}（${new URL(connection.endpoint).host}）` : provider;
-    modelConfig={name:model||'',source,provider,recipient,connection,target,hasSavedKey:source==='local'&&Boolean(key),keyHint:source==='local'?maskedModelKey(key):'',issue,
+    return {destination,target,provider,recipient,
+      rankingModel:connection?.api==='responses' && destination===legacyModelProvider(model)?model:target,
       consentKey:`rankingConsent:experience:${destination||'none'}`};
-    ai=modelService(store,{key,model,connection:source==='unavailable'?null:connection,
-      cap:Number(process.env.CAREER_RADAR_DAILY_TOKENS ?? 60000),request:modelRequest});
-    const rankingModel=connection?.api==='responses' && destination===legacyModelProvider(model)?model:target;
-    ranking=createRanking(store,ai.evaluate,rankingModel,{collectedOnly:true,consentKey:consentKey()});
+  }
+  function bindRanking(rankingModel) {
+    ranking=createRanking(store,ai.evaluate?evaluateWithFallback:null,rankingModel,{collectedOnly:true,consentKey:consentKey()});
     rankOff=ranking.subscribe((run,id)=>{
       if(run.profileId!==store.activeProfile().id) return;
       const revision=++rankingRevision;
       notify('ai-score-updated',id?{id,profileId:run.profileId,item:run.items[id],revision}:{run,revision});
     });
+  }
+  function configureModel({key,model,source,connection,issue}) {
+    const identity=modelIdentity(model,connection);
+    modelConfig={name:model||'',source,provider:identity.provider,recipient:identity.recipient,connection,target:identity.target,
+      hasSavedKey:source==='local'&&Boolean(key),keyHint:source==='local'?maskedModelKey(key):'',issue,consentKey:identity.consentKey};
+    ai=modelService(store,{key,model,connection:source==='unavailable'?null:connection,
+      cap:Number(process.env.CAREER_RADAR_DAILY_TOKENS ?? 0),request:modelRequest});
+    bindRanking(identity.rankingModel);
+  }
+  async function switchModelOnQuota() {
+    if (quotaSwitchPromise) return quotaSwitchPromise;
+    quotaSwitchPromise = (async () => {
+      for (const fallback of modelSettings.profileSummaries().filter((item) => !item.active && item.hasKey)) {
+        let detail, key;
+        try {
+          detail = modelSettings.profileDetail(fallback.id);
+          key = await modelSettings.profileKey(fallback.id);
+        } catch { continue; }
+        if (!detail?.connection || !detail.model || !key) continue;
+        const identity = modelIdentity(detail.model, detail.connection);
+        const next = modelService(store, { key, model: detail.model, connection: detail.connection,
+          cap: Number(process.env.CAREER_RADAR_DAILY_TOKENS ?? 0), request: modelRequest });
+        if (!next.evaluate) continue;
+        const previous = ai;
+        ai = next;
+        modelConfig = { ...modelConfig, name: detail.model, provider: identity.provider, recipient: identity.recipient,
+          connection: detail.connection, source: 'local', hasSavedKey: true, keyHint: maskedModelKey(key), issue: '',
+          target: identity.target, consentKey: identity.consentKey };
+        rankOff?.();
+        bindRanking(identity.rankingModel);
+        previous.close();
+        modelSettings.activateProfile(fallback.id);
+        notify('career:notice', `模型服务商额度不足，已自动切换到 ${modelConfig.provider} · ${modelConfig.name}。`);
+        return true;
+      }
+      return false;
+    })().finally(() => { quotaSwitchPromise = null; });
+    return quotaSwitchPromise;
+  }
+  async function evaluateWithFallback(criteria, job, signal) {
+    try { return await ai.evaluate(criteria, job, signal); }
+    catch (error) {
+      if (error.code !== 'quota' || !await switchModelOnQuota()) throw error;
+      return ai.evaluate(criteria, job, signal);
+    }
   }
   configureModel(modelSettings.defaults);
   function assertModelTarget(target) {
@@ -90,6 +156,11 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
   const openedSources=new Map(), openingSources=new Map();
   const loginKey=id=>'sourceLogin:'+id;
   const supportsLogin=rule=>!rule.importOnly && (!rule.feed || Boolean(rule.loginUrl || rule.loginCookie || rule.loginSuccessPath));
+  const portalName=id=>portals.find(rule=>rule.id===id)?.name || id;
+  const sourceBaseId=rule=>rule ? (rule.baseId || (rule.id.startsWith('smart-') && defaultRules.some(item=>item.id===rule.id.slice(6)) ? rule.id.slice(6) : '')) : '';
+  const sourceLabel=rule=>{ const base=sourceBaseId(rule); return base ? portalName(base) : rule.name; };
+  const searchSources=()=>portals.filter(rule=>!sourceBaseId(rule));
+  const searchKey=()=>String(process.env.CAREER_RADAR_BRAVE_SEARCH_KEY ?? '').trim();
   const accounts=async counts=>Promise.all(portals.map(async rule=>{
     const {id,name,url,domains,mode}=rule;
     const canLogin=supportsLogin(rule);
@@ -97,13 +168,20 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     const confirmedAt=store.getSetting(loginKey(id))?.at;
     const automatic=raw==='已检测到登录凭据' || raw==='本次登录已确认';
     const state=automatic?raw:confirmedAt && !rule.loginCookie?'登录已手动确认':raw;
+    const derived=portals.find(item=>sourceBaseId(item)===id && item.id!==id);
+    const authorization=mode==='authorized' ? null : portals.find(item=>item.mode==='authorized' && sourceBaseId(item)===id);
+    const authorizationId=mode==='authorized' ? id : authorization?.id || '';
+    const revokeId=[mode==='authorized'?rule:authorization].filter(item=>item && !defaultRules.some(defaultRule=>defaultRule.id===item.id)).map(item=>item.id)[0] || '';
     return {id,name,url,domains,mode,state,confirmedAt:confirmedAt||null,canLogin,authenticated:automatic || Boolean(confirmedAt && !rule.loginCookie),
       windowOpen:openedSources.has(id),loginPending:openedSources.get(id)?.loginPending===true,
-      canPasteLink:!rule.importOnly&&Boolean(rule.detailPattern),jobCount:counts[id]||0,
+      canPasteLink:!rule.importOnly&&Boolean(rule.detailPattern),jobCount:(counts[id]||0)+(derived ? counts[derived.id]||0 : 0),
+      startUrl:rule.startUrl||rule.url,search:rule.search||adapterTemplate.search,
+      canSmartConnect:!rule.importOnly&&!rule.feed,
+      baseId:sourceBaseId(rule),authorizationId,authorized:mode==='authorized'||Boolean(authorization),revokeId,
       article:rule.article===true,mini:Boolean(rule.parameters),importOnly:rule.importOnly===true,custom:!defaultRules.some(item=>item.id===id),
-      permissionUrl:mode==='authorized'?rule.permissionUrl:''};
+      permissionUrl:rule.permissionUrl||''};
   }));
-  const syncSources=()=>portals.filter(rule=>rule.mode==='authorized').map(({id,name})=>({id,name,ready:true}));
+  const syncSources=()=>portals.filter(rule=>rule.mode==='authorized').map(rule=>({id:rule.id,name:sourceLabel(rule),ready:true}));
   const collection=()=>{
     const tasks=scheduler.list();
     const finished=tasks.filter(t=>t.status==='done'&&t.finishedAt).sort((a,b)=>b.finishedAt.localeCompare(a.finishedAt))[0];
@@ -112,16 +190,23 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
   };
   schedules=createSchedules({store,scheduler,sources:syncSources,notify:()=>notify('tasks-updated')});
   schedules.progress(scheduler.list());
+  const defaultBoardPreferences={view:'auto',sort:'auto',density:'comfortable',aiExpanded:false,setupDismissed:false,filtersOpen:false};
+  const boardPreferences=()=>{
+    const saved=store.getSetting('board:preferences',{});
+    return {...defaultBoardPreferences,...saved,aiExpanded:Boolean(saved.aiExpanded),setupDismissed:Boolean(saved.setupDismissed),filtersOpen:Boolean(saved.filtersOpen)};
+  };
   const state=()=>({workflowVersion:3,profiles:store.getProfiles(),profile:store.activeProfile(),zone,sources:store.getSources(),
     lastSync:null,syncHistory:[],refreshing:false,lastBrowse:store.getSetting('browse:last',''),
     portals:portals.filter(rule=>!rule.importOnly).map(({id,name,url})=>({id,name,url})),
-    sourceNames:Object.fromEntries(portals.map(({id,name})=>[id,name])),
+    sourceNames:Object.fromEntries(portals.map(rule=>[rule.id,sourceLabel(rule)])),
     recommended:[],employers:store.getSetting('targetEmployers',[]),syncProgress:null,browserCapture:false,
     jobImport:{titles:matchingTitles(store.activeProfile())},funnel:{configured:ranking.configured,provider:modelConfig.provider,
       model:modelConfig.name,recipient:modelConfig.recipient,target:modelConfig.target,consent:ranking.configured&&store.getSetting(consentKey(),false),
-      usage:ai.usage(),cap:ai.limit},
+      usage:ai.usage(),cap:Number.isFinite(ai.limit)?ai.limit:0},
     sourcePresets:presetRules.filter(preset=>!portals.some(rule=>rule.id===preset.id && rule.mode==='authorized'))
-      .map(({id,name})=>({id,name})),collection:collection(),websiteSearch:{domestic:true,configured:false,queries:[]}});
+      .map(({id,name})=>({id,name})),collection:collection(),
+    websiteSearch:{domestic:true,configured:Boolean(searchKey()),queries:portalQueries(store.activeProfile(),searchSources())},
+    boardPreferences:boardPreferences(),resumes:store.getSetting('resumeLibrary',[])});
   let current;
   const drafts=new Map();
   async function confirmLogin(id) {
@@ -276,12 +361,112 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     const profile=store.activeProfile();
     switch(name) {
       case 'state':return state();
+      case 'preferences:get': case 'preferences/get':return boardPreferences();
+      case 'resumes':return store.getSetting('resumeLibrary',[]);
+      case 'resume/save':{
+        const items=store.getSetting('resumeLibrary',[]);
+        const saved={...body,id:String(body?.id ?? '')};
+        if(!saved.id) throw new Error('缺少简历编号。');
+        const index=items.findIndex(item=>item.id===saved.id);
+        const formal=!(saved.source==='manual'&&saved.status==='draft');
+        if(index<0 && formal && items.filter(item=>item.source!=='manual'||item.status!=='draft').length>=5)
+          throw new Error('最多保存 5 份简历，请先移除一份。草稿简历不限数量。');
+        const record={id:saved.id,name:String(saved.name ?? '简历').slice(0,200),size:Number(saved.size) || 0,
+          sourceText:String(saved.sourceText ?? '').slice(0,100000),parsed:saved.parsed && typeof saved.parsed==='object' ? saved.parsed : {},
+          pinned:Boolean(saved.pinned ?? items[index]?.pinned),source:['manual','upload'].includes(saved.source) ? saved.source : items[index]?.source ?? 'upload',
+          status:['draft','complete'].includes(saved.status) ? saved.status : items[index]?.status ?? 'complete',
+          fingerprint:String(saved.fingerprint ?? legacyResumeFingerprint(saved)),
+          createdAt:items[index]?.createdAt ?? new Date().toISOString(),updatedAt:new Date().toISOString()};
+        if(index<0) items.push(record); else items[index]={...items[index],...record};
+        store.putSetting('resumeLibrary',items);
+        return items;
+      }
+      case 'resume/reorder':{
+        const items=store.getSetting('resumeLibrary',[]);
+        const ids=Array.isArray(body?.ids) ? body.ids.map(String) : [];
+        if(ids.length!==items.length || new Set(ids).size!==items.length) throw new Error('简历排序数据不完整。');
+        const ordered=ids.map(id=>items.find(item=>item.id===id)).filter(Boolean);
+        store.putSetting('resumeLibrary',ordered);
+        return ordered;
+      }
+      case 'resume/dedupe':{
+        const items=store.getSetting('resumeLibrary',[]);
+        const key=item=>String(item.fingerprint ?? legacyResumeFingerprint(item));
+        const latestByKey=new Map();
+        for(const item of [...items].sort((a,b)=>resumeTime(a)-resumeTime(b))) latestByKey.set(key(item),item);
+        const kept=items.filter(item=>latestByKey.get(key(item))?.id===item.id);
+        const removed=items.filter(item=>!kept.some(keep=>keep.id===item.id));
+        const replacement=new Map(removed.map(item=>[item.id,latestByKey.get(key(item)).id]));
+        if(removed.length){
+          store.putSetting('resumeLibrary',kept);
+          for(const profile of store.getProfiles()){
+            const ids=(profile.resumeIds ?? []).map(id=>replacement.get(id) ?? id).filter((id,index,all)=>all.indexOf(id)===index);
+            if(ids.length!==(profile.resumeIds ?? []).length || ids.some((id,index)=>id!==profile.resumeIds[index])) store.updateProfile({...profile,resumeIds:ids});
+          }
+          store.selectProfile(profile.id);
+        }
+        return {resumes:kept,removedIds:removed.map(item=>item.id)};
+      }
+      case 'resume/pin':{
+        const items=store.getSetting('resumeLibrary',[]);
+        const target=items.find(item=>item.id===String(body?.id));
+        if(!target) throw new Error('找不到这份简历。');
+        const wasPinned=Boolean(target.pinned);
+        if(!wasPinned) for(const item of items) item.pinned=false;
+        target.pinned=!wasPinned;
+        const ordered=[...items.filter(item=>item.pinned),...items.filter(item=>!item.pinned)];
+        store.putSetting('resumeLibrary',ordered);
+        return ordered;
+      }
+      case 'resume/remove':{
+        const id=String(body?.id ?? '');
+        const items=store.getSetting('resumeLibrary',[]).filter(item=>item.id!==id);
+        store.putSetting('resumeLibrary',items);
+        const activeId=store.getSetting('profile');
+        for(const item of store.getProfiles().filter(profile=>(profile.resumeIds ?? []).includes(id))){
+          store.updateProfile({...item,resumeIds:(item.resumeIds ?? []).filter(value=>value!==id)});
+        }
+        if(!items.length)for(const item of store.getProfiles())store.updateProfile(clearResumeParsed(item));
+        store.selectProfile(activeId);
+        return items;
+      }
+      case 'resume/clear':{
+        store.putSetting('resumeLibrary',[]);
+        const activeId=store.getSetting('profile');
+        for(const item of store.getProfiles())store.updateProfile(clearResumeParsed({...item,resumeIds:[]}));
+        store.selectProfile(activeId);
+        return [];
+      }
+      case 'preferences:save': case 'preferences/save':{
+        const current=boardPreferences();
+        const patch=body && typeof body==='object' ? body : {};
+        const views=['auto','collected','collected-all','fresh','domestic','automatic','candidates','matched','tracked','due','hidden'];
+        const next={...current,
+          view:views.includes(patch.view) ? patch.view : current.view,
+          sort:['auto','match','recent','ai','followup'].includes(patch.sort) ? patch.sort : current.sort,
+          density:['comfortable','compact'].includes(patch.density) ? patch.density : current.density,
+          aiExpanded:Boolean(patch.aiExpanded ?? current.aiExpanded),
+          setupDismissed:Boolean(patch.setupDismissed ?? current.setupDismissed),
+          filtersOpen:Boolean(patch.filtersOpen ?? current.filtersOpen)};
+        store.putSetting('board:preferences',next);
+        return next;
+      }
       case 'tasks':{
         const tasks=scheduler.list();
         schedules.progress(tasks);
         return {...schedules.snapshot(),tasks,syncSources:syncSources(),parallel:scheduler.parallelInfo()};
       }
-      case 'jobs':return store.list(q,profile,q.offset===undefined?20:24,ranking.get(profile)?.items);
+      case 'portal-search':{
+        const key=searchKey();
+        if(!key) throw new Error('尚未配置在线搜索密钥，请直接点击招聘网站搜索链接。');
+        const queries=portalQueries(profile,searchSources());
+        if(!queries.length) throw new Error('请先保存至少一个目标城市和岗位。');
+        return searchPortals(queries,key,profile);
+      }
+      case 'jobs':{
+        const limit=Math.min(20,Math.max(5,Number.parseInt(q.limit,10)||10));
+        return store.list(q,profile,q.offset===undefined?limit:24,ranking.get(profile)?.items);
+      }
       case 'detail':{
         const job=store.detail(q.id);
         return {...job,canApplyInApp:Boolean(job.applyUrl && sessionRule(job,job.applyUrl))};
@@ -289,9 +474,49 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
       case 'ranking/snapshot':return {run:ranking.get(profile),revision:rankingRevision};
       case 'accounts':{
         const {totals:{sourceCounts,acquired,eligible}}=store.list({view:'collected'},profile,1);
-        return {accounts:await accounts(sourceCounts),tasks:scheduler.list(),usage:ai.usage(),cap:ai.limit,storagePath:path,acquired,eligible};
+        return {accounts:await accounts(sourceCounts),tasks:scheduler.list(),usage:ai.usage(),cap:Number.isFinite(ai.limit)?ai.limit:0,storagePath:path,acquired,eligible};
       }
       case 'collection':if(body)collectAll(profile); return collection();
+      case 'adapter/smart':{
+        const source=body?.id ? ruleFor(body.id) : null;
+        const base=webUrl(body?.startUrl || body?.url || source?.startUrl || source?.url);
+        if(!base) throw new Error('请选择招聘网站，或填写招聘网站首页网址。');
+        const parsed=new URL(base);
+        if(parsed.port) throw new Error('智能接入暂不支持带端口的网址。');
+        const domain=parsed.hostname.toLowerCase().replace(/^www\./,'');
+        const known=source || defaultRules.find(rule=>(rule.domains ?? []).some(item=>domain===item || domain.endsWith('.'+item)));
+        const search=source?.search ?? known?.search ?? adapterTemplate.search;
+        const profile=store.activeProfile();
+        const term=value=>String(value ?? '').trim().slice(0,120);
+        const title=term(body?.title ?? profile?.titles?.[0]);
+        const city=term(body?.city ?? profile?.cities?.[0]);
+        const start=new URL(base);
+        for(const [key,value] of [['title',title],['city',city]]) {
+          const param=search?.[key];
+          if(param && value) start.searchParams.set(param,value);
+        }
+        const startUrl=start.href;
+        const permissionUrl=webUrl(body?.permissionUrl || source?.permissionUrl || parsed.origin+'/');
+        if(!permissionUrl) throw new Error('许可说明网址无效。');
+        const builtIn=Boolean(source && defaultRules.some(rule=>rule.id===source.id));
+        const id=source ? (builtIn ? `smart-${source.id}` : source.id) :
+          'site-'+domain.replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,42);
+        const label=source ? (source.name.endsWith('（授权同步）') ? source.name : `${source.name}（授权同步）`) : domain;
+        const rule=validateAdapter({
+          id,name:term(body?.name || label).slice(0,80),mode:'authorized',
+          baseId:builtIn ? source.id : sourceBaseId(source),
+          url:webUrl(source?.url || parsed.origin+'/'),domains:source?.domains?.length ? source.domains : [domain],
+          permissionUrl,startUrl,
+          detailPattern:source?.detailPattern ?? known?.detailPattern ?? adapterTemplate.detailPattern,
+          detailQueryRequiredPath:source?.detailQueryRequiredPath,
+          detailPathIdentity:source?.detailPathIdentity,
+          search,maxPages:source?.maxPages ?? 4,
+          verification:source?.verification ?? known?.verification ?? adapterTemplate.verification,
+          dom:{...adapterTemplate.dom,...(source?.dom ?? known?.dom ?? {})},
+          loginCookie:source?.loginCookie,loginUrl:source?.loginUrl,loginStatusUrl:source?.loginStatusUrl,
+        });
+        return rule;
+      }
       case 'adapter/template':{
         const result=await dialog.showSaveDialog({defaultPath:'招聘来源规则模板.json',filters:[{name:'JSON',extensions:['json']}]});
         if(result.canceled)return false;
@@ -300,10 +525,12 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
       }
       case 'adapter/preset':
       case 'adapter/install':{
-        const rule=validateAdapter(name==='adapter/preset'?presetRules.find(preset=>preset.id===body?.id):body);
+        const supplied=name==='adapter/preset'?{...presetRules.find(preset=>preset.id===body?.id),confirmed:body?.confirmed}:body;
+        const {confirmed,...input}=supplied || {};
+        const rule=validateAdapter(input);
         if(defaultRules.some(r=>r.id===rule.id) || portals.some(r=>r.id===rule.id && r.domains.join()!==rule.domains.join()))throw new Error('请为新来源使用独立标识。');
         if(scheduler.list().some(t=>t.platformId===rule.id && !['done','cancelled'].includes(t.status)))throw new Error('请先完成或取消这个来源的现有任务。');
-        if(rule.mode==='authorized' && !(await dialog.showMessageBox({type:'question',message:'确认此来源许可自动读取岗位？',detail:rule.permissionUrl,buttons:['取消','确认接入'],defaultId:0,cancelId:0})).response)throw new Error('已取消。');
+        if(rule.mode==='authorized' && !confirmed && !(await dialog.showMessageBox({type:'question',message:'确认此来源许可自动读取岗位？',detail:`许可说明：${rule.permissionUrl}\n岗位列表：${rule.startUrl}`,buttons:['取消','确认接入'],defaultId:0,cancelId:0})).response)throw new Error('已取消。');
         store.putSetting('adapters',[...custom().filter(r=>r.id!==rule.id),rule]);reload();return true;
       }
       case 'adapter/revoke':{
@@ -373,12 +600,17 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
         const savedProbe=store.getSetting('modelProbe');
         const lastProbe=ranking.configured && savedProbe?.model===config.name &&
           (savedProbe.target?savedProbe.target===config.target:legacyModelProvider(config.name)===config.connection.id)?savedProbe:null;
-        return {...config,configured:ranking.configured,canSave:await modelSettings.available(),presets:modelPresets,protocols:modelProtocols,lastProbe,usage:ai.usage(),cap:ai.limit};
+        return {...config,configured:ranking.configured,canSave:await modelSettings.available(),presets:modelPresets,protocols:modelProtocols,lastProbe,usage:ai.usage(),cap:Number.isFinite(ai.limit)?ai.limit:0};
       }
       case 'model/list':{
         const connection=modelConnection(body);
         const current=await modelSettings.load();
-        const key=modelLookupKey(body?.key)||(sameModelDestination(current.connection,connection)?current.key:'');
+        let key=modelLookupKey(body?.key);
+        if(!key&&body?.profileId) {
+          const detail=modelSettings.profileDetail(body.profileId);
+          if(sameModelDestination(detail.connection,connection))key=await modelSettings.profileKey(body.profileId);
+        }
+        if(!key&&sameModelDestination(current.connection,connection))key=current.key;
         if(!key&&!connection.optionalKey)throw new Error('请先输入当前服务商的 API 密钥。');
         return {models:await listModels(connection,key,modelRequest)};
       }
@@ -408,7 +640,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
       case 'model/profile-test':{
         const detail=modelSettings.profileDetail(body.id);
         const key=await modelSettings.profileKey(body.id);
-        const service=modelService(store,{key,model:detail.model,connection:detail.connection,cap:ai.limit,request:modelRequest});
+        const service=modelService(store,{key,model:detail.model,connection:detail.connection,cap:Number.isFinite(ai.limit)?ai.limit:0,request:modelRequest});
         const checkedAt=new Date().toISOString();
         await probeModel(service).catch(error=>{store.putSetting('modelProbe',{checkedAt,model:detail.model,provider:detail.connection?.name||'',ok:false});throw error;});
         store.putSetting('modelProbe',{checkedAt,model:detail.model,provider:detail.connection?.name||'',ok:true});

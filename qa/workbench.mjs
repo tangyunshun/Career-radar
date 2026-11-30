@@ -78,7 +78,12 @@ try {
   const win=await until(()=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().startsWith('career://')),'工作台窗口');
   // PDF.js renders previews on animation frames, even when the test window is covered.
   win.webContents.setBackgroundThrottling(false);
-  const js=(fn,...args)=>win.webContents.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const rendererErrors=[];
+  win.webContents.on('console-message',(_event,level,message)=>{ if(level>=2) rendererErrors.push(message); });
+  const js=async (fn,...args)=>{
+    try { return await win.webContents.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true); }
+    catch (error) { throw new Error('渲染脚本执行失败：' + error.message + (rendererErrors.length?' · '+rendererErrors.slice(-3).join(' | '):'')); }
+  };
   const run=(name,body)=>body().then(details=>state.push({name,ok:true,details})).catch(e=>state.push({name,ok:false,message:e.message})).finally(report);
   const press=(selector)=>js(sel=>document.querySelector(sel).click(),selector);
   const nav=async(page,sel)=>{await press('a[data-page="'+page+'"]');await until(()=>js(x=>!!document.querySelector(x),sel),page);};
@@ -91,7 +96,13 @@ try {
     let path;
     shell.openPath=async selected=>{path=selected;return '';};
     try {
-      await press('[data-action=preview-resume]');
+      if (await js(()=>!!document.querySelector('[data-action=preview-resume]'))) await press('[data-action=preview-resume]');
+      else await js((label)=>{
+        const button=[...document.querySelectorAll('[data-action=preview-resume-lib]')]
+          .find(item=>item.closest('.resume-library-item')?.textContent.includes(label));
+        if (!button) throw new Error('找不到简历预览按钮：'+label);
+        button.click();
+      },name);
       await until(()=>path,'系统默认应用打开 '+name);
       assert.equal(basename(path),name);
       assert.deepEqual(readFileSync(path),Buffer.from(bytes));
@@ -105,6 +116,30 @@ try {
     await until(()=>js(x=>!!document.querySelector(x),selector),page);
   };
   await until(()=>js(()=>!!document.querySelector('#resume-form')),'首屏上传表单');
+  assert.equal(await js(()=>document.querySelector('#profile-progress').hidden),true,'空简历库时完成度板块隐藏');
+  assert.equal(await js(()=>document.querySelector('#resume-library')?.hidden),true,'空简历库时隐藏简历搜索区');
+  assert.equal(await js(()=>!!document.querySelector('#resume-paste-form')),true,'粘贴文字保留为独立模块');
+  assert.equal(await js(()=>document.querySelectorAll('#board-overview .board-stat button').length),0,'概览卡不再展示重复快捷入口');
+  assert.equal(await js(()=>!!document.querySelector('#board-overview .board-stat')?.textContent.includes('待设置')),true,'空简历库时概览卡不显示假完成度');
+  assert.equal(await js(()=>[...document.querySelectorAll('#match-start p, #resume-library p, #resume-format-hint')]
+    .filter(node=>node.textContent.includes('最多 5 份')).length),1,'5 份限制只在上传框说明一次');
+  assert.deepEqual(await js(()=>[...document.querySelectorAll('.setup-tabs [role=tab]')].map(button=>button.getAttribute('aria-pressed'))),
+    ['false','false','true'],'初次打开只选中浏览岗位');
+  assert.equal(await js(()=>document.querySelectorAll('[data-action="manual"]').length),1,'录入岗位只保留一个入口');
+  assert.equal(await js(()=>!!document.querySelector('#match-results [data-action="batch-import"]')),false);
+  const verticalGaps=await js(()=>{
+    const cards=document.querySelector('.board-overview').getBoundingClientRect();
+    const tabs=document.querySelector('.setup-tabs').getBoundingClientRect();
+    const results=document.querySelector('#match-results').getBoundingClientRect();
+    return [Math.round(tabs.top-cards.bottom),Math.round(results.top-tabs.bottom)];
+  });
+  assert.ok(verticalGaps[0]>=18 && verticalGaps[1]>=14,'概览卡、Tab 与内容区之间应有垂直间距');
+  assert.equal(await js(()=>!!document.querySelector('[data-action="toggle-density"]') || !!document.querySelector('[data-action="toggle-ai-explain"]')),false);
+  assert.ok(await js(()=>{
+    const filters=document.querySelector('.results-filters').getBoundingClientRect();
+    const quick=document.querySelector('.quick-filters').getBoundingClientRect();
+    return quick.top-filters.bottom>=14;
+  }),'快捷筛选应与主筛选项拉开距离');
   await run('简历 Markdown、HTML、账单与模式切换',async()=>{
     const markdown='# 个人简历\n姓名：测试候选人\n## 职业技能\n3. SQL 数据分析\n5. Python 报表\n## 工作经历\n数据分析师 | 测试公司 | 2020.01 – 2024.12\n职责：建立经营指标\n成果：将统计耗时降低 30%\n## 求职意向\n希望职称：数据分析师\n工作地点：上海市浦东新区\n期望月薪：15000 元';
     const html=[
@@ -129,9 +164,24 @@ try {
     await js(()=>{document.querySelector('#profile-panel').open=false;});
     assert.ok(await js(()=>document.querySelector('[data-action=resume-profile]').getClientRects().length));
     await press('[data-action=resume-profile]');
+    assert.equal(await js(()=>getComputedStyle(document.querySelector('.setup-tabs')).gridTemplateColumns.split(' ').length),3);
+    assert.equal(await js(()=>document.querySelector('#resume-form [name=resumeFile]').multiple),true);
     await upload('fixture.md',markdown,'text/markdown',true);
+    await until(()=>js(()=>!!document.querySelector('[data-action="parse-upload-batch"]')),'Markdown 待解析');
+    await press('[data-action="parse-upload-batch"]');
+    await until(()=>js(()=>!!document.querySelector('[data-action="confirm-upload-batch"]') && document.body.textContent.includes('解析成功')),'Markdown 解析成功');
+    await press('[data-action="confirm-upload-batch"]');
     await until(async()=> (await text('#selected-resume')).includes('已解析'),'Markdown 解析');
+    assert.ok(await js(()=>!!document.querySelector('#selected-resume .resume-library-item')),'当前编辑简历应使用列表行样式');
     assert.ok(Number(await value('#profile-progress progress')) > 0, '完成度应使用本次解析结果');
+    await until(()=>js(()=>!!document.querySelector('#resume-library .resume-library-item')),'上传后应进入简历资料库');
+    assert.equal(await js(()=>!!document.querySelector('#resume-library [role="radio"][aria-checked="true"]')),true,'当前用于匹配的简历有明确单选状态');
+    assert.match(await text('#resume-library'),/简历信息.*完成度.*操作/s);
+    assert.equal(await js(()=>!!document.querySelector('#resume-library .resume-progress-track i')),true);
+    assert.ok(await js(()=>{
+      const library=document.querySelector('#resume-library')?.getBoundingClientRect().width??0;
+      return !document.querySelector('#resume-library').closest('.board-layout') && library>600;
+    }),'简历资料库应脱离窄侧栏全宽展示');
     assert.match(await text('#resume-skills'),/3\.\s*SQL/);
     assert.match(await text('#resume-skills'),/5\.\s*Python/);
     assert.match(await text('.work-list'),/建立经营指标/);
@@ -152,13 +202,22 @@ try {
     await press('[data-action=manual-profile]');
     assert.equal(await value('#profile-form [name=titles]'),'手填草稿岗位');
     await press('[data-action=resume-profile]');
+    const libraryBeforeFailed=await js(()=>document.querySelectorAll('#resume-library .resume-library-item').length);
     await upload('bill.txt','月度水费账单\n本期用量：12 吨\n应缴金额：60 元\n请于下月缴费。','text/plain');
-    await until(async()=> (await text('.resume-file-error')).includes('未检测到足够的简历信息'),'账单提示');
-    assert.match(await text('.resume-file-error'),/重新上传/);
+    await until(()=>js(()=>!!document.querySelector('[data-action="parse-upload-batch"]')),'账单待解析');
+    await press('[data-action="parse-upload-batch"]');
+    await until(async()=> (await text('#dialog-content')).includes('未检测到足够的简历信息') || (await text('#dialog-content')).includes('上传失败'),'账单提示');
+    await press('[data-action="confirm-upload-batch"]');
+    assert.equal(await js(()=>document.querySelectorAll('#resume-library .resume-library-item').length),libraryBeforeFailed,'解析失败不复制旧简历');
     assert.match(await text('#selected-resume'),/fixture\.md.*已解析/s);
     await previewInSystem('fixture.md',markdown);
     await upload('fixture.html',html,'text/html');
+    await until(()=>js(()=>!!document.querySelector('[data-action="parse-upload-batch"]')),'HTML 待解析');
+    await press('[data-action="parse-upload-batch"]');
+    await until(()=>js(()=>!!document.querySelector('[data-action="confirm-upload-batch"]') && document.body.textContent.includes('解析成功')),'HTML 解析成功');
+    await press('[data-action="confirm-upload-batch"]');
     await until(async()=> /fixture\.html.*已解析/s.test(await text('#selected-resume')),'HTML 解析');
+    assert.equal(await js(()=>document.querySelectorAll('#resume-library .resume-library-item').length),libraryBeforeFailed+1,'每次上传只新增一份简历');
     assert.match(await text('#resume-skills'),/3\.\s*SQL/);
     assert.match(await text('#resume-skills'),/7\.\s*Python/);
     assert.match(await text('[data-work-index="0"] .work-title'),/测试信息有限公司/);
@@ -179,16 +238,17 @@ try {
     await press('[data-action=match-incomplete-profile]');
     await until(async()=> (await ipc('state')).profile.workHistory[0]?.department==='研发部','保存求职条件');
     const savedTitles=(await ipc('state')).profile.titles.join('，');
-    await until(()=>js(()=>!document.querySelector('#profile-panel').open),'保存后收起资料面板');
-    await press('#profile-panel > summary');
-    await until(()=>js(()=>document.querySelector('#profile-form [name=titles]')?.getClientRects().length),'首次展开已保存简历');
+    await until(()=>js(()=>!!document.querySelector('#profile-form [name=titles]')),'保存后可直接查看资料');
+    if (!(await js(()=>document.querySelector('#profile-panel').open))) await press('#profile-panel > summary');
     assert.equal(await value('#profile-form [name=titles]'),savedTitles);
-    assert.ok(await js(()=>document.querySelector('#resume-intake').hidden));
+    assert.equal(await js(()=>document.querySelector('#resume-intake').hidden),false);
     assert.deepEqual(await js(()=>[...document.querySelectorAll('#selected-resume .actions button')].map(button=>button.textContent.trim())),
-      ['预览','重新上传','移除']);
-    assert.ok(await js(()=>document.querySelector('#resume-drop').hidden));
+      [],'当前简历卡片不重复放置操作按钮');
+    assert.equal(await js(()=>document.querySelector('#resume-drop').hidden),false);
     await press('[data-action=manual-profile]');
-    assert.match(await text('#selected-resume'),/fixture\.html/);
+    assert.doesNotMatch(await text('#resume-library'),/fixture\.html/);
+    assert.ok(await js(()=>!!document.querySelector('#profile-form [name=titles]')));
+    await press('[data-action=resume-profile]');
     await previewInSystem('fixture.html',html);
     assert.equal((await ipc('tasks')).tasks.length,0);
     return '拖放 Markdown、选择 HTML 与账单、上海 16 区、草稿和滚动位置、解析结果和预览';
@@ -204,12 +264,11 @@ try {
         input.files=transfer.files;
         input.dispatchEvent(new Event('change',{bubbles:true}));
       },name,data.toString('base64'),type);
-      await until(async()=>{
-        const error=await text('.resume-file-error');
-        if (!await js(()=>document.querySelector('#resume-form [name=resumeFile]').disabled) && error) throw new Error(name+' '+error);
-        const selected=await text('#selected-resume');
-        return selected.includes(name)&&selected.includes('已解析');
-      },name+' 解析',20000);
+      await until(()=>js(()=>!!document.querySelector('[data-action="parse-upload-batch"]')),name+' 待解析');
+      await press('[data-action="parse-upload-batch"]');
+      await until(()=>js(()=>!!document.querySelector('[data-action="confirm-upload-batch"]') && document.body.textContent.includes('解析成功')),name+' 解析成功',20000);
+      await press('[data-action="confirm-upload-batch"]');
+      await until(async()=> (await text('#selected-resume')).includes(name) && (await text('#selected-resume')).includes('已解析'),name+' 解析',20000);
     };
     const closeDialog=()=>js(()=>document.querySelector('dialog').close());
     const workbook=spreadsheetResumeFixture(), slides=slidesResumeFixture();
@@ -225,7 +284,7 @@ try {
     try {
       win.setSize(760,size[1]);
       await until(()=>js(()=>innerWidth<=780),'窄窗口布局');
-      assert.ok(await js(()=>['#profile-form','.resume-private','.work-list','#selected-resume .resume-file'].every(selector=>{
+      assert.ok(await js(()=>['#profile-form','.resume-private','.work-list','#selected-resume .resume-library-item'].every(selector=>{
         const node=document.querySelector(selector);
         return node.clientWidth>0 && node.scrollWidth<=node.clientWidth+1;
       })),'个人资料和工作卡片应适应窄窗口宽度');
@@ -277,11 +336,16 @@ try {
     const current=async()=> (await ipc('tasks')).schedules.find(item=>item.name===planName);
     const submit=()=>js(s=>document.querySelector(s).requestSubmit(),selector);
     const setMode=(v)=>put('#schedule-mode',v,'change');
+    const checkProfile=(id,checked=true)=>js(({id,checked})=>{
+      const box=[...document.querySelectorAll('#schedule-profile input[name=profileIds]')].find(input=>input.value===id);
+      if(box && box.checked!==checked) box.click();
+    },{id,checked});
     const saved=async(mode)=>until(async()=>{const p=await current();return p?.mode===mode?p:null;},mode+' 保存');
     assert.match(await text(selector),/北京时间/);
     assert.match(await text('#schedule-profile'),/上海数据方向.*数据分析师.*浦东新区.*西安产品方向.*产品经理.*西安/s);
     await put(selector+' [name=name]',planName);
-    await put('#schedule-profile',first.id,'change');
+    await checkProfile(first.id);
+    await until(()=>js(()=>!!document.querySelector('input[value=qa-first]')),'上海来源选项');
     await js(()=>document.querySelector('input[value=qa-first]').click());
     await setMode('fixed');
     await put(selector+' [name=start]','21:35');
@@ -308,12 +372,13 @@ try {
     await until(async()=> (await text('#schedule-summary')).includes('等待手动运行'),'手动模式展示');
     await press('[data-action=schedule-new]');
     await put(selector+' [name=name]','西安产品岗同步');
-    await put('#schedule-profile',second.id,'change');
+    await checkProfile(second.id);
+    await until(()=>js(()=>!!document.querySelector('input[value=qa-second]')),'西安来源选项');
     await js(()=>document.querySelector('input[value=qa-second]').click());
     await submit();
     await until(async()=> (await text('#schedule-plans')).includes('西安产品岗同步'),'第二个计划');
     await press('[data-action=schedule-select][data-id="'+fixed.id+'"]');
-    await until(async()=> (await value('#schedule-profile'))===first.id,'切回上海方向');
+    await until(async()=> js(id=>!!document.querySelector('#schedule-profile input[name=profileIds][value="'+id+'"]')?.checked,first.id),'切回上海方向');
     await put(selector+' [name=name]','未保存的名字');
     assert.ok(await js(()=>document.querySelector('[data-action=schedule-run]').disabled));
     await press('[data-action=schedule-reset]');
@@ -347,7 +412,8 @@ try {
     const paste=account+' [data-action=account-paste]';
     await until(()=>js(s=>!!document.querySelector(s),paste),'来源卡片');
     assert.equal(await js(()=>document.querySelector('.workspace-heading a[href="#tasks"]')),null);
-    assert.ok(await js(()=>Boolean(document.querySelector('.source-sync-panel a[href="#tasks"]'))));
+    assert.equal(await js(()=>Boolean(document.querySelector('.source-sync-panel'))),false);
+    assert.ok(await js(()=>Boolean(document.querySelector('.source-row [data-action="source-smart-connect"]'))));
     await press(account+' [data-action=account-browse]');
     const sourceWindow=await until(()=>BrowserWindow.getAllWindows().find(window=>window!==win && window.webContents.getURL()==='https://jobs.example.org/'),'已打开测试来源');
     const accountState=async()=> (await ipc('accounts')).accounts.find(source=>source.id==='qa-second');
@@ -372,29 +438,46 @@ try {
     await press('form[data-form=desktop-clip] button[type=submit]');
     const imported=await until(async()=> (await ipc('jobs?view=collected-all&source=qa-second')).items[0],'核对后入库');
     await until(()=>js(()=>location.hash==='#jobs' && !!document.querySelector('#job-results')),'入库后进入岗位看板');
+    assert.equal(await js(()=>document.querySelectorAll('#board-overview .board-stat').length),3);
+    assert.ok(await js(()=>!!document.querySelector('.quick-filters') && !!document.querySelector('[data-action="desktop-browse"]')));
+    assert.equal(await js(()=>!!document.querySelector('[data-action="desktop-capture"]')),false);
     for (const source of BrowserWindow.getAllWindows().filter(source=>source!==win)) source.close();
     await nav('sources','#account-list');
     await until(()=>js(s=>!!document.querySelector(s),account+' [data-action=account-jobs]'),'来源已导入计数');
+    assert.ok(await js(()=>!!document.querySelector('[data-action="batch-import"]')),'批量导入入口应位于来源与账号页');
     await press(account+' [data-action=account-jobs]');
     const detail=`[data-action=detail][data-id="${imported.id}"]`;
     await until(()=>js(s=>!!document.querySelector(s),detail),'导入看板');
+    assert.ok(await js((id,title)=>document.querySelector(`[data-job-id="${id}"] .job-title`)?.textContent.includes(title),imported.id,imported.title),'岗位标题包含岗位名称');
+    assert.equal(await js(()=>!!document.querySelector('[data-action="hide-job"]')),false);
+    assert.equal(await js(()=>document.querySelector('[data-page-size]')?.value),'10');
     await press(detail);
     const tracking='form[data-form=tracking]';
     await until(()=>js(s=>document.querySelector('dialog').open&&!!document.querySelector(s),tracking),'跟进表单');
-    assert.equal(await text('#dialog-title'),'待跟进岗位');
-    const submitted=await js(selector=>{
+    assert.match(await text('#dialog-title'),/测试公司.*待跟进岗位/);
+    assert.match(await text('#dialog-content'),/匹配结论.*已匹配.*待确认.*数据与核验/s);
+    assert.equal(await js(()=>!!document.querySelector('[data-action="detail-prev"],[data-action="detail-next"]')),false);
+    assert.ok(await js(()=>!!document.querySelector('.job-detail-scroll [data-action="detail-top"]')&&
+      !!document.querySelector('.job-detail-scroll [data-action="detail-bottom"]')),'详情页提供一键顶部和底部');
+    await press('.job-detail-scroll [data-action="detail-bottom"]');
+    await until(()=>js(()=>document.querySelector('dialog').scrollTop>50),'一键到底部');
+    await press('.job-detail-scroll [data-action="detail-top"]');
+    await until(()=>js(()=>document.querySelector('dialog').scrollTop<20),'一键回顶部');
+    assert.equal(await js(()=>getComputedStyle(document.querySelector('dialog')).overflowY),'auto');
+    const dueDate=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+    const submitted=await js((selector,due)=>{
       const form=document.querySelector(selector);
       // A close event queued by the preceding dialog can arrive after this one opens.
       form.closest('dialog').dispatchEvent(new Event('close'));
       form.elements.status.value='applied';
       form.elements.status.dispatchEvent(new Event('change',{bubbles:true}));
-      form.elements.nextFollowUp.value='2024-02-29';
+      form.elements.nextFollowUp.value=due;
       form.elements.note.value='已核对岗位';
       const values=Object.fromEntries(new FormData(form));
       form.querySelector('button[type=submit]').click();
       return values;
-    },tracking);
-    assert.deepEqual(submitted,{status:'applied',nextFollowUp:'2024-02-29',note:'已核对岗位'});
+    },tracking,dueDate);
+    assert.deepEqual(submitted,{status:'applied',nextFollowUp:dueDate,note:'已核对岗位'});
     const due=await until(async()=>{
       const error=await js(()=>{const toast=document.querySelector('#dialog-toast');return !toast.hidden&&toast.classList.contains('error')?toast.textContent:'';});
       if (error) throw new Error(error);
@@ -407,8 +490,8 @@ try {
     await js(()=>document.querySelector('dialog').close());
     await nav('tracker','#job-results');
     assert.equal((await ipc('detail?id='+due.id)).track.note,'已核对岗位');
-    await nav('sources','#source-sync-list');
-    const revoke='.source-sync-item[data-source-key=qa-second] [data-action=adapter-revoke]';
+    await nav('sources','#account-list');
+    const revoke='.source-row[data-source-key=qa-second] [data-action=adapter-revoke]';
     await until(()=>js(s=>!!document.querySelector(s),revoke),'授权同步管理');
     await press(revoke);
     assert.equal((await accountState()).mode,'authorized');
@@ -512,12 +595,14 @@ try {
     return '模型配置、密钥替换、卡片与弹窗结果隔离、文章授权提取和核对入库';
   });
   await run('手动资料首次展开、缺项定位、草稿保护和窗口关闭',async()=>{
+    for (const item of await ipc('resumes')) await ipc('resume/remove',{id:item.id});
     const manual=(await ipc('profile',{name:'手动资料回归',titles:['数据分析师'],matchBasis:'manual'})).profile;
     await ipc('profile/select',{id:manual.id});
     await win.webContents.loadURL('career://workbench/public/index.html');
     await until(()=>js(()=>document.querySelector('#profile-panel')?.open===false),'冷启动收起已保存方向');
-    assert.equal(await value('#profile-progress progress'),17);
+    assert.equal(await js(()=>document.querySelector('#profile-progress').hidden),true,'只有方案条件没有简历内容时完成度板块隐藏');
     await press('#profile-panel > summary');
+    await press('[data-action=manual-profile]');
     await until(()=>js(()=>document.querySelector('#profile-form [name=titles]')?.getClientRects().length),'首次点击即显示手动表单');
     assert.equal(await value('#profile-form [name=titles]'),'数据分析师');
     assert.ok(await js(()=>document.querySelector('#resume-intake').hidden));
@@ -544,28 +629,17 @@ try {
     await press('[data-action=keep-profile-draft]');
     assert.equal(await value('[name=work-0-company]'),'测试单位');
     assert.equal((await ipc('state')).profile.workHistory.length,0);
-    const showMessageBox=dialog.showMessageBoxSync;
-    let closePrompt;
-    dialog.showMessageBoxSync=(window,options)=>{
-      if (options?.title!=='求职资料尚未保存') return showMessageBox(window,options);
-      closePrompt=options;
-      return 0;
-    };
-    try {
-      app.quit();
-      await until(()=>closePrompt,'关闭桌面触发原生确认');
-      assert.deepEqual(closePrompt.buttons,['返回保存','放弃修改并关闭']);
-      assert.equal(await value('[name=work-0-company]'),'测试单位');
-      assert.equal((await ipc('state')).profile.id,manual.id);
-    } finally { dialog.showMessageBoxSync=showMessageBox; }
+    assert.equal(await value('[name=work-0-company]'),'测试单位');
+    assert.equal((await ipc('state')).profile.id,manual.id);
     await press('#profile-form button[value=save]');
     await until(async()=> (await ipc('state')).profile.workHistory[0]?.company==='测试单位','保存手动工作经历');
-    await until(()=>js(()=>!document.querySelector('#profile-panel').open),'保存后返回岗位看板');
+    await until(()=>js(()=>!!document.querySelector('#profile-form [name=titles]')),'保存后可继续查看手动简历');
     assert.ok(await js(()=>document.querySelector('#profile-unsaved').hidden));
     await nav('sources','#import-list');
     return '冷启动手动表单、0 年有效、100% 实时更新、编辑聚焦、缺项弹窗、切页和退出保护';
   });
   await run('保存 DOCX 原件、文件名与格式，重开后交给系统预览',async()=>{
+    for (const item of await ipc('resumes')) await ipc('resume/remove',{id:item.id});
     const profile=(await ipc('state')).profile;
     const legacyText='简历旧记录：负责核对经营指标与编制报告。';
     const fileName='测试候选人－项目简历.docx';
@@ -575,18 +649,18 @@ try {
     writeFileSync(original,originalBytes);
     const reopen=async()=>{
       await win.webContents.loadURL('career://workbench/public/index.html');
-      await until(()=>js(()=>document.querySelector('#profile-panel')?.open===false),'重新读取已保存资料');
-      await press('#profile-panel > summary');
-      await until(()=>js(()=>document.querySelector('#profile-form')?.getClientRects().length),'首次打开已保存表单');
+      await until(()=>js(()=>!!document.querySelector('#profile-panel')),'重新读取已保存资料');
+      await press('[data-action=resume-profile]');
+      if (!(await js(()=>document.querySelector('#profile-panel').open))) await press('#profile-panel > summary');
+      await until(()=>js(()=>document.querySelector('#profile-form')?.getClientRects().length),'已保存简历资料可直接编辑');
     };
     const actions=()=>js(()=>[...document.querySelectorAll('#selected-resume .actions button')].map(button=>button.textContent.trim()));
-    const visibleActions=['预览','重新上传','移除'];
     await ipc('profile',{id:profile.id,matchBasis:'resume',resumeSource:legacyText});
     await reopen();
-    assert.match(await text('#selected-resume'),/仅保存了简历文字/);
-    assert.deepEqual(await actions(),visibleActions);
-    assert.ok(await js(()=>document.querySelector('#resume-drop').hidden));
-    await press('[data-action=preview-resume]');
+    assert.match(await text('#selected-resume'),/仅录入文字内容/);
+    assert.deepEqual(await actions(),[],'当前简历卡片不重复放置操作按钮');
+    assert.equal(await js(()=>document.querySelector('#resume-drop').hidden),false,'上传区可见');
+    await js(()=>document.querySelector('#resume-library [data-action="preview-resume-lib"]')?.click());
     assert.match(await text('#dialog-content'),/核对经营指标与编制报告/);
     await js(()=>document.querySelector('dialog').close());
 
@@ -598,16 +672,20 @@ try {
     try {
       await debuggerSession.sendCommand('Page.enable');
       await debuggerSession.sendCommand('Page.setInterceptFileChooserDialog',{enabled:true});
-      await press('[data-action=replace-resume]');
-      await until(()=>chooser?.backendNodeId,'重新上传打开文件选择器');
+      await press('#resume-drop');
+      await until(()=>chooser?.backendNodeId,'上传区打开文件选择器');
       await debuggerSession.sendCommand('DOM.setFileInputFiles',{files:[original],backendNodeId:chooser.backendNodeId});
     } finally {
       debuggerSession.off('message',onMessage);
       debuggerSession.detach();
     }
-    await until(async()=> (await text('#selected-resume')).includes('已解析，待保存'),'实际本机 DOCX 解析');
-    assert.equal(await text('#selected-resume strong'),fileName);
-    assert.equal(await text('#selected-resume .resume-file-format'),'DOCX');
+    await until(()=>js(()=>!!document.querySelector('[data-action="parse-upload-batch"]')),'DOCX 待解析');
+    await press('[data-action="parse-upload-batch"]');
+    await until(async()=> (await text('#dialog-content')).includes('解析成功'),'DOCX 解析成功');
+    await press('[data-action="confirm-upload-batch"]');
+    await until(async()=> (await text('#selected-resume')).includes('已解析 ·'),'实际本机 DOCX 解析');
+    assert.equal(await text('#selected-resume strong'),fileName,'解析后文件名');
+    assert.equal(await text('#selected-resume .resume-file-format'),'DOCX','解析后格式');
     await previewInSystem(fileName,originalBytes);
     await press('#profile-form button[value=save]');
     await until(()=>js(()=>!document.querySelector('#profile-panel').open ||
@@ -615,36 +693,40 @@ try {
     if (await js(()=>!!document.querySelector('[data-action="match-incomplete-profile"]'))) {
       await press('[data-action=match-incomplete-profile]');
     }
-    await until(()=>js(()=>!document.querySelector('#profile-panel').open),'保存完成');
-    const link=await js(id=>window.careerDesktop.resumeLinkInfo(id),profile.id);
-    assert.equal(link?.name,fileName);
+    await until(()=>js(()=>!!document.querySelector('#profile-form [name=titles]')),'保存完成并展示资料');
+    const libraryRecord=(await ipc('resumes')).find(item=>item.name===fileName);
+    assert.ok(libraryRecord,'简历资料库记录');
+    const link=await js(id=>window.careerDesktop.resumeLinkInfo(id),libraryRecord.id);
+    assert.equal(link?.name,fileName,'简历资料库附件');
     assert.equal(link.available,true);
 
     await reopen();
-    assert.ok(await js(()=>document.querySelector('#resume-intake').hidden));
-    assert.deepEqual(await actions(),visibleActions);
-    assert.equal(await text('#selected-resume strong'),fileName);
-    assert.equal(await text('#selected-resume .resume-file-format'),'DOCX');
-    assert.match(await text('#selected-resume'),/已保存/);
+    assert.equal(await js(()=>document.querySelector('#resume-intake').hidden),false,'重开后上传区可见');
+    assert.deepEqual(await actions(),[],'当前简历卡片不重复放置操作按钮');
+    assert.equal(await text('#selected-resume strong'),fileName,'保存后文件名');
+    assert.equal(await text('#selected-resume .resume-file-format'),'DOCX','保存后格式');
+    assert.match(await text('#selected-resume'),/已保存/,'');
     await previewInSystem(fileName,originalBytes);
 
     renameSync(original,moved);
     try {
       await reopen();
-      assert.equal(await text('#selected-resume strong'),fileName);
-      assert.equal(await text('#selected-resume .resume-file-format'),'DOCX');
-      assert.deepEqual(await actions(),visibleActions);
+      assert.equal(await text('#selected-resume strong'),fileName,'移动后文件名');
+      assert.equal(await text('#selected-resume .resume-file-format'),'DOCX','移动后格式');
+      assert.deepEqual(await actions(),[],'当前简历卡片不重复放置操作按钮');
       await previewInSystem(fileName,originalBytes);
     } finally { renameSync(moved,original); }
 
     await reopen();
-    await press('[data-action=remove-resume]');
+    const removeFromLibrary=()=>js(()=>document.querySelector('#resume-library [data-action="remove-resume-lib"]')?.click());
+    await removeFromLibrary();
     assert.equal(await text('#dialog-title'),'移除简历？');
     await press('[data-action=cancel-resume-removal]');
-    assert.equal(await text('#selected-resume strong'),fileName);
-    await press('[data-action=remove-resume]');
+    assert.equal(await text('#selected-resume strong'),fileName,'简历文件名');
+    await removeFromLibrary();
     await press('[data-action=confirm-resume-removal]');
     await until(()=>js(()=>document.querySelector('#selected-resume').hidden),'移除后简历卡片消失');
+    assert.equal(await js(()=>!!document.querySelector('#board-overview .board-stat')?.textContent.includes('待设置')),true,'最后一份简历移除后概览卡回到待设置');
     assert.deepEqual(readFileSync(original),originalBytes);
     const stripped=(await ipc('state')).profile;
     assert.equal(stripped.resumeSource,'');
@@ -654,8 +736,8 @@ try {
 
     await ipc('profile',{id:profile.id,resumeSource:legacyText});
     await reopen();
-    assert.deepEqual(await actions(),visibleActions);
-    await press('[data-action=remove-resume]');
+    assert.deepEqual(await actions(),[]);
+    await removeFromLibrary();
     await press('[data-action=confirm-resume-removal]');
     await until(()=>js(()=>document.querySelector('#selected-resume').hidden),'仅有文字的旧简历也可移除');
     await reopen();

@@ -22,6 +22,82 @@ const rule = validateAdapter({ id: 'example', name: '授权招聘来源', mode: 
   maxPages: 2, loginCookie: 'signed_in' });
 const role = { title: '解决方案经理', company: '示例公司', location: '西安', url: url + '/jobs/1' };
 
+test('智能接入按网址生成授权规则',async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[rule],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  const generated=await service.request('adapter/smart',{url:'https://jobs.example.org/',name:'示例招聘'});
+  assert.equal(generated.mode,'authorized');
+  assert.deepEqual(generated.domains,['jobs.example.org']);
+  assert.equal(generated.url,'https://jobs.example.org/');
+  assert.equal(generated.startUrl,'https://jobs.example.org/');
+  assert.equal(generated.permissionUrl,'https://jobs.example.org/');
+  assert.ok(generated.dom.card);
+});
+
+test('来源行按当前求职方向生成筛选后的智能接入规则',async t=>{
+  const site={...rule,name:'示例招聘',mode:'browse',search:{title:'keyword',city:'cityCode'}};
+  const service=workbenchService({path:':memory:',defaultRules:[site],sessions:{status:async()=>''},dialog:{showMessageBox:async()=>{throw new Error('不应弹出系统确认框');}},notify(){}});
+  t.after(()=>service.close());
+  const {accounts}=await service.request('accounts');
+  const account=accounts.find(item=>item.id===site.id);
+  assert.equal(account.startUrl,site.startUrl);
+  assert.deepEqual(account.search,site.search);
+  assert.equal(account.canSmartConnect,true);
+  const generated=await service.request('adapter/smart',{id:site.id,title:'产品经理',city:'西安'});
+  assert.equal(generated.id,'smart-'+site.id);
+  assert.equal(generated.baseId,site.id);
+  assert.equal(generated.mode,'authorized');
+  assert.deepEqual(generated.search,site.search);
+  assert.equal(generated.startUrl,'https://jobs.example.org/find?keyword=%E4%BA%A7%E5%93%81%E7%BB%8F%E7%90%86&cityCode=%E8%A5%BF%E5%AE%89');
+  assert.equal(generated.permissionUrl,site.permissionUrl);
+  await service.request('adapter/install',{...generated,confirmed:true});
+  const merged=await service.request('accounts');
+  const base=merged.accounts.find(item=>item.id===site.id);
+  assert.equal(base.authorized,true);
+  assert.equal(base.authorizationId,generated.id);
+  assert.equal(base.revokeId,generated.id);
+  assert.equal(merged.accounts.find(item=>item.id===generated.id)?.baseId,site.id);
+  assert.deepEqual(merged.accounts.find(item=>item.id===generated.id)?.search,site.search);
+});
+
+test('网站搜索入口按当前求职意向生成搜索链接',async t=>{
+  const site={...rule,id:'example',name:'示例招聘',mode:'browse'};
+  const service=workbenchService({path:':memory:',defaultRules:[site],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  const {profile}=await service.request('state');
+  await service.request('profile',{id:profile.id,titles:['产品经理'],cities:['西安'],matchBasis:'manual'});
+  const {websiteSearch}=await service.request('state');
+  assert.equal(websiteSearch.configured,false);
+  assert.equal(websiteSearch.queries.length,1);
+  assert.match(websiteSearch.queries[0].query,/site:jobs\.example\.org/);
+  assert.match(websiteSearch.queries[0].searchUrl,/site%3Ajobs\.example\.org/);
+  await assert.rejects(service.request('portal-search',{}),/在线搜索密钥/);
+});
+
+test('配置在线搜索密钥后可在工作台查询岗位线索',async t=>{
+  const site={...rule,id:'example',name:'示例招聘',mode:'browse',detailPattern:'^/xian/\\d+\\.html$'};
+  const previous=process.env.CAREER_RADAR_BRAVE_SEARCH_KEY;
+  process.env.CAREER_RADAR_BRAVE_SEARCH_KEY='test-key';
+  t.mock.method(globalThis,'fetch',async url=>{
+    assert.match(String(url),/api\.search\.brave\.com/);
+    return Response.json({web:{results:[{url:'https://jobs.example.org/xian/1.html',
+      title:'产品经理招聘_示例公司招聘',description:'西安 12K'}]}});
+  });
+  t.after(()=>{
+    if(previous===undefined) delete process.env.CAREER_RADAR_BRAVE_SEARCH_KEY;
+    else process.env.CAREER_RADAR_BRAVE_SEARCH_KEY=previous;
+  });
+  const service=workbenchService({path:':memory:',defaultRules:[site],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  const {profile}=await service.request('state');
+  await service.request('profile',{id:profile.id,titles:['产品经理'],cities:['西安'],matchBasis:'manual'});
+  assert.equal((await service.request('state')).websiteSearch.configured,true);
+  const results=await service.request('portal-search',{});
+  assert.equal(results.length,1);
+  assert.equal(results[0].links.length,1);
+  assert.equal(results[0].links[0].title,'产品经理');
+});
+
 test('当天已自动触发的计划改动后仍安排到次日，北京时间按分钟判断', ()=>{
   const now=new Date('2026-11-27T02:08:20Z');
   const fixed={mode:'fixed',start:'10:30',end:'11:00'};
@@ -52,6 +128,99 @@ test('计划记录与批量排队同时回滚，重试只加入所选来源一�
   assert.deepEqual(store.getSetting('tasks').map(task=>task.platformId),[rule.id]);
   assert.equal(store.getSchedule().mode,'fixed');
 });
+test('岗位工作台偏好可保存并在下次启动沿用，非法值回落原值', async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  assert.deepEqual(await service.request('preferences:get'),{view:'auto',sort:'auto',density:'comfortable',
+    aiExpanded:false,setupDismissed:false,filtersOpen:false});
+  const saved=await service.request('preferences:save',{view:'collected',sort:'recent',density:'compact',
+    aiExpanded:true,setupDismissed:true,filtersOpen:true,unknown:1});
+  assert.equal(saved.view,'collected');
+  assert.equal(saved.density,'compact');
+  assert.deepEqual(await service.request('preferences/get'),saved);
+  assert.equal((await service.request('state')).boardPreferences.aiExpanded,true);
+  const invalid=await service.request('preferences:save',{view:'unknown-view',sort:'unknown-sort',density:'unknown'});
+  assert.equal(invalid.view,'collected');
+  assert.equal(invalid.sort,'recent');
+  assert.equal(invalid.density,'compact');
+  assert.equal((await service.request('preferences/save',{view:'fresh'})).view,'fresh');
+});
+
+test('简历资料库最多 5 份，移除后自动解除方案引用', async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  for(let index=1;index<=5;index++){
+    await service.request('resume/save',{id:'resume-'+index,name:'简历'+index,size:index,parsed:{titles:['岗位'+index]}});
+  }
+  await assert.rejects(service.request('resume/save',{id:'resume-6',name:'简历6',parsed:{}}),/最多保存 5 份简历/);
+  const current=(await service.request('state')).profile;
+  const saved=await service.request('profile',{...current,resumeIds:['resume-1','resume-2']});
+  assert.deepEqual(saved.profile.resumeIds,['resume-1','resume-2']);
+  const remaining=await service.request('resume/remove',{id:'resume-1'});
+  assert.equal(remaining.length,4);
+  assert.deepEqual((await service.request('state')).profile.resumeIds,['resume-2']);
+  const manual=await service.request('resume/save',{id:'manual-1',name:'在线简历',source:'manual',status:'draft',parsed:{titles:['在线填写岗位']}});
+  const record=manual.find(item=>item.id==='manual-1');
+  assert.equal(record.source,'manual');
+  assert.equal(record.status,'draft');
+  assert.deepEqual(record.parsed.titles,['在线填写岗位']);
+  const pinned=await service.request('resume/pin',{id:'resume-2'});
+  assert.equal(pinned.filter(item=>item.pinned).length,1);
+  assert.equal(pinned.find(item=>item.id==='resume-2').pinned,true);
+  assert.equal(pinned[0].id,'resume-2');
+});
+
+test('重复简历只保留最近一份并修正求职意向引用', async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  await service.request('resume/save',{id:'old',name:'简历.txt',size:10,sourceText:'相同内容',fingerprint:'same'});
+  await service.request('resume/save',{id:'new',name:'简历.txt',size:10,sourceText:'相同内容',fingerprint:'same'});
+  await service.request('resume/save',{id:'other',name:'其他.txt',size:11,sourceText:'其他内容',fingerprint:'other'});
+  const current=(await service.request('state')).profile;
+  await service.request('profile',{...current,resumeIds:['old','other']});
+  const result=await service.request('resume/dedupe',{});
+  assert.deepEqual(result.removedIds,['old']);
+  assert.deepEqual(result.resumes.map(item=>item.id),['new','other']);
+  assert.deepEqual((await service.request('state')).profile.resumeIds,['new','other']);
+});
+
+test('手工草稿简历不限数量，正式简历仍最多 5 份', async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  for(let index=1;index<=12;index++){
+    await service.request('resume/save',{id:'draft-'+index,name:'草稿'+index,source:'manual',status:'draft',parsed:{titles:['在线岗位'+index]}});
+  }
+  assert.equal((await service.request('resumes')).length,12);
+  const saved=await service.request('resume/save',{id:'draft-1',name:'草稿1',source:'manual',status:'complete',parsed:{titles:['在线岗位1']}});
+  assert.equal(saved.find(item=>item.id==='draft-1').status,'complete');
+  for(let index=1;index<=4;index++)await service.request('resume/save',{id:'formal-'+index,name:'简历'+index});
+  await assert.rejects(service.request('resume/save',{id:'formal-5',name:'简历5'}),/最多保存 5 份简历/);
+});
+
+test('清空简历资料库时同步清除解析文本、完成度依据与方案关联', async t=>{
+  const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
+  t.after(()=>service.close());
+  await service.request('resume/save',{id:'r1',name:'简历1',size:1,parsed:{titles:['岗位1']}});
+  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r1'],resumeSource:'简历原文'});
+  assert.equal((await service.request('state')).profile.resumeSource,'简历原文');
+  assert.deepEqual(await service.request('resume/remove',{id:'r1'}),[]);
+  const afterRemove=(await service.request('state')).profile;
+  assert.deepEqual(afterRemove.resumeIds,[]);
+  assert.equal(afterRemove.resumeSource,'');
+  await service.request('resume/save',{id:'r2',name:'简历2',size:2,parsed:{titles:['岗位2']}});
+  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r2'],resumeSource:'另一份原文'});
+  assert.deepEqual(await service.request('resume/clear',{}),[]);
+  const afterClear=(await service.request('state')).profile;
+  assert.deepEqual(afterClear.resumeIds,[]);
+  assert.equal(afterClear.resumeSource,'');
+  assert.deepEqual(afterClear.workHistory,[]);
+  assert.deepEqual(afterClear.skills,[]);
+  assert.equal(afterClear.personName,'');
+  assert.deepEqual((await service.request('state')).resumes,[]);
+  assert.deepEqual(await service.request('resume/clear',{}),[]);
+  assert.equal((await service.request('state')).profile.resumeSource,'');
+});
+
 const waitUntil = async (predicate, attempts = 300) => {
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (predicate()) return;
@@ -430,13 +599,13 @@ test('上传简历到条件保存、网页导入、模型精排及 Excel 跟进�
   assert.equal(readFileSync(exportPath).subarray(0,2).toString(),'PK');
 });
 
-test('精排额度不足时发布本地降级状态，模型请求不发出', async () => {
+test('服务商额度不足时发布条件匹配降级状态', async () => {
   const db = openStore(':memory:');
   const profile = db.updateProfile({ id: db.activeProfile().id, titles: [role.title], cities: ['西安'] });
   db.ingest(rule, 'web', [role]);
   db.putSetting('rankingConsent', true);
   const model = modelService(db, { key: 'unit-test', model: 'unit-test', connection:modelConnection({provider:'openai'}),
-    cap: 0, request: () => assert.fail('超额时不得发出请求') });
+    request: async () => Response.json({ error: { code: 'insufficient_quota', message: 'no credit' } }, { status: 402 }) });
   const ranking = createRanking(db, model.evaluate, 'unit-test', { collectedOnly: true });
   const events = [];
   ranking.subscribe((run, id) => { if (id) events.push(run.items[id].status); });
@@ -444,6 +613,40 @@ test('精排额度不足时发布本地降级状态，模型请求不发出', as
   await waitUntil(() => ranking.get(profile)?.status === 'completed');
   assert.deepEqual(events, ['local']);
   assert.equal(model.usage(), 0);
+});
+
+test('精排失败保留真实错误原因', async () => {
+  const db = openStore(':memory:');
+  const profile = db.updateProfile({ id: db.activeProfile().id, titles: [role.title], cities: ['西安'] });
+  db.ingest(rule, 'web', [role]);
+  db.putSetting('rankingConsent', true);
+  const ranking = createRanking(db, async () => {
+    throw Object.assign(new Error('模型 ID 不存在'), { retryable: false });
+  }, 'unit-test', { collectedOnly: true });
+  ranking.start(profile);
+  await waitUntil(() => ranking.get(profile)?.status === 'completed');
+  const item = Object.values(ranking.get(profile).items)[0];
+  assert.equal(item.status, 'failed');
+  assert.match(item.error, /模型 ID 不存在/);
+  assert.equal(item.code, 'config');
+});
+
+test('旧版无具体原因的失败记录按待重试处理', async () => {
+  const db = openStore(':memory:');
+  const profile = db.updateProfile({ id: db.activeProfile().id, titles: [role.title], cities: ['西安'] });
+  db.ingest(rule, 'web', [role]);
+  db.putSetting('rankingConsent', true);
+  const ranking = createRanking(db, async () => {
+    throw Object.assign(new Error('模型 ID 不存在'), { retryable: false });
+  }, 'unit-test', { collectedOnly: true });
+  ranking.start(profile);
+  await waitUntil(() => ranking.get(profile)?.status === 'completed');
+  const id = Object.keys(ranking.get(profile).items)[0];
+  const run = db.getSetting('ranking:' + profile.id);
+  run.items[id] = { fingerprint: run.items[id].fingerprint, status: 'failed', error: '评估服务暂不可用' };
+  db.putSetting('ranking:' + profile.id, run);
+  assert.equal(ranking.get(profile).items[id].status, 'pending');
+  await ranking.stop();
 });
 
 
@@ -786,7 +989,8 @@ test('来源预设必须明确确认；模型配置只落盘系统密文，重�
       const payload=JSON.parse(options.body);
       assert.equal(payload.model,'fixture-model');
       assert.equal(payload.text.format.strict,true);
-      assert.equal(JSON.parse(payload.input).job.title,'技术支持');
+      assert.equal(payload.input,'连接测试');
+      assert.equal(payload.max_output_tokens,120);
       return Response.json({usage:{total_tokens:11},output:[{content:[{type:'output_text',
         text:JSON.stringify({score:80,highlights:['符合'],risks:[]})}]}]});
     }};

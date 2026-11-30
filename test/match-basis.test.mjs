@@ -58,6 +58,19 @@ test('简历公司名不参与匹配，售前相关岗位即使薪资或区县�
   assert.equal(assess(job, { ...profile, excluded: ['目标企业'] }).related, false);
 });
 
+test('条件匹配分数由真实岗位字段和求职条件复现，不凭空生成', () => {
+  const profile = normalizeProfile({
+    matchBasis: 'resume', titles: ['方案经理', '产品经理'], cities: ['西安'],
+    education: 'bachelor', years: 10, skills: ['能源', '项目管理', '需求分析', 'Java', '招投标'],
+  });
+  const job = { title: '产品经理 （新能源/风电/光伏）', company: '鑫达软件',
+    location: '西安·雁塔区·鱼化寨', experience: '3-5年', education: '大专', description: '' };
+  const result = assess(job, profile);
+  assert.equal(result.score, 89);
+  assert.deepEqual(result.dimensions.map((item) => item.label), ['岗位', '地区与城市', '简历技能', '学历', '工作年限']);
+  assert.ok(result.reasons.includes('职位原文与简历技能重合：能源'));
+});
+
 test('移除和恢复岗位保留投递进度，刷新不重置移除状态', () => {
   const store = openStore(':memory:');
   const source = store.addSource({ name: '示例企业', board: 'https://jobs.ashbyhq.com/example' });

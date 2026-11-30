@@ -19,6 +19,13 @@ const icons = {
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
   upload: '<path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4"/>',
   file: '<path d="M7 3h7l4 4v14H7zM14 3v5h4M10 13h5m-5 4h5"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/>',
+  filter: '<path d="M4 6h16M7 12h10m-7 6h4"/>',
+  bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+  pin: '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5m2 10v6"/>',
+  up: '<path d="m6 15 6-6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
 };
 const icon = (name) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + icons[name] + '</svg>';
 const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -76,10 +83,16 @@ const updateNotice = () => state?.collection ? '' :
 let resultVersion = 0, queryTimer, toastTimer, busy = false, currentDialogJob, pendingProfile = null;
 let editorMode = null, setupError = '', resumePaste = '', resumePreview = null, searchOutcome = null, searching = false;
 let showResumeIntake = true;
+let jobTab = 'jobs', skipRenderDraftCapture = false, pageSize = 10;
 let selectedResume = null, resumeRequest = 0, pdfPreview = null;
 let savedResume = null, resumeReplacement = false;
 let resumeReading = false, resumeFeedback = null;
+let resumeLibrary = [], activeResumeId = null, pendingResumeIds = null, uploadBatch = null;
+let resumeLibraryQuery = '', resumeLibraryFilter = 'all', resumeLibraryPage = 1, resumeLibraryPageSize = 10;
+let pendingTaskProfileId = null, pendingTaskProfileIds = null, afterProfileSaved = null;
+let resumeSelectionInitialized = false;
 let focusProfileOnJobs = false;
+let pendingTrackerFocus = null;
 const editorDrafts = {resume:null,manual:null};
 const dirtyProfileModes = new Set();
 const confirmedProfileSubmissions = new WeakSet();
@@ -89,7 +102,11 @@ let rankingStream, rankingRun, clipReview, dialogToastTimer, modelTestState = {}
 const desktop = window.careerDesktop;
 let collectionTimer;
 let salaryFilter = '', minimumScore = '', jobFiltersOpen = false;
+let boardSetupDismissed = false;
+const baseBoardPreferences = { view: 'auto', sort: 'auto', density: 'comfortable', aiExpanded: false, setupDismissed: false, filtersOpen: false };
+let boardPreferences = { ...baseBoardPreferences };
 const jobCardSnapshots = new WeakMap();
+const defaultBoardPreferences = () => ({ ...baseBoardPreferences });
 for (const element of document.querySelectorAll('[data-icon]')) element.innerHTML = icon(element.dataset.icon);
 
 async function api(path, method = 'GET', body) {
@@ -97,6 +114,21 @@ async function api(path, method = 'GET', body) {
     return await desktop.request(path,body instanceof Blob ? await body.arrayBuffer() : body ?? (method === 'POST' ? {} : undefined));
   } catch (error) {
     throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));
+  }
+}
+async function saveBoardPreferences(patch = {}) {
+  boardPreferences = { ...boardPreferences, ...patch };
+  try { await api('preferences:save', 'POST', boardPreferences); }
+  catch (error) { notify('页面偏好保存失败。' + error.message, true); }
+}
+function applyBoardPreferences(saved = {}) {
+  boardPreferences = { ...defaultBoardPreferences(), ...saved };
+  boardSetupDismissed = boardPreferences.setupDismissed === true;
+  jobFiltersOpen = boardPreferences.filtersOpen === true;
+  if (page === 'jobs') {
+    view = boardPreferences.view !== 'auto' && Object.hasOwn(views, boardPreferences.view) ? boardPreferences.view : matchView();
+    sort = boardPreferences.sort !== 'auto' && ['match', 'recent', 'ai'].includes(boardPreferences.sort) ?
+      boardPreferences.sort : state.funnel?.configured ? 'ai' : 'match';
   }
 }
 function notify(text, error = false) {
@@ -117,6 +149,17 @@ async function withButton(button, action) {
   catch (error) { notify(error.message, true); }
   finally { if (button) button.disabled = false; }
 }
+function confirmJobAction(title, message, confirmLabel, proceed, danger = false) {
+  currentDialogJob = null;
+  showDialog(title, `<p>${message}</p><div class="actions spaced">${btn('取消', 'cancel-job-action', '', 'secondary', 'autofocus')}
+    ${btn(confirmLabel, 'confirm-job-action', danger ? 'trash' : 'chevron', danger ? 'danger' : 'primary')}</div>`);
+  $('[data-action="cancel-job-action"]', dialog).onclick = () => dialog.close();
+  const confirm = $('[data-action="confirm-job-action"]', dialog);
+  confirm.onclick = () => void withButton(confirm, async () => {
+    dialog.close();
+    await proceed();
+  });
+}
 function header(title, description, actions = '', small = false) {
   return `<header class="workspace-heading ${small ? 'compact' : ''}"><div><h1>${title}</h1><p>${description}</p></div>
     ${actions ? '<div class="actions">' + actions + '</div>' : ''}</header>`;
@@ -129,9 +172,10 @@ function showDialog(title, html, layout = '', jobScore = '') {
   const heading = $('#dialog-title');
   heading.textContent = title;
   $('.job-detail-score', dialog)?.remove();
+  $('.job-detail-scroll', dialog)?.remove();
   if (layout === 'job') {
     heading.title = title;
-    $('#close-dialog').insertAdjacentHTML('beforebegin', `<div class="job-detail-score">${jobScore}</div>`);
+    $('#close-dialog').insertAdjacentHTML('beforebegin', `<div class="job-detail-scroll">${btn('顶部', 'detail-top', 'up', 'text')}${btn('底部', 'detail-bottom', 'down', 'text')}</div><div class="job-detail-score">${jobScore}</div>`);
   } else heading.removeAttribute('title');
   dialog.classList.toggle('job-sheet',layout==='job');
   dialog.classList.toggle('document-preview',layout==='document');
@@ -185,7 +229,7 @@ function searchSummary() {
 
 const listViews = {
   jobs:[['collected','通过初筛','eligible'],['collected-all','全部导入','acquired'],['fresh','今日发现','fresh']],
-  tracker:[['tracked','全部跟进','tracked'],['due','待跟进','due'],['hidden','已隐藏','hidden']],
+  tracker:[['tracked','全部跟进','tracked'],['due','待跟进','due']],
 };
 
 function refreshViewNavigation() {
@@ -195,56 +239,197 @@ function refreshViewNavigation() {
   }
 }
 
+const salaryFilterLabels = { fit: '符合期望薪资', known: '已披露薪资', unknown: '薪资待确认' };
+
+function boardOverview() {
+  const profile = pendingProfile ?? state.profile;
+  const complete = 6 - profileMissing(profile).length;
+  const percent = Math.round(complete * 100 / 6);
+  const ready = profileReady(state.profile);
+  const linked = resumeLibrary.filter((item) => linkedResumeIds().includes(item.id));
+  const average = linked.length ? Math.round(linked.reduce((sum, item) => sum + resumeCompletion(item).percent, 0) / linked.length) : 0;
+  const hasResumeContent = resumeLibrary.length > 0;
+  const showProgress = hasResumeContent && ready;
+  const aiConfigured = Boolean(state.funnel?.configured);
+  const aiCount = Object.keys(rankingRun?.items ?? {}).length;
+  const aiStatus = !aiConfigured ? '条件匹配已开启' : rankingRun?.status === 'running' ? 'AI 正在逐条评估' :
+    aiCount ? 'AI 结果正在补充' : 'AI 精排待开始';
+  return `<article class="board-stat board-stat-resume">
+      <div class="board-stat-top"><span>${icon('target')}</span><small>求职简历</small></div>
+      <strong>${showProgress ? percent + '%' : '待设置'}</strong>
+      <p>${linked.length ? `共 ${linked.length} 份简历 · 平均完成 ${average}%` : showProgress ? '资料越完整，匹配理由越准确。' : '上传或填写简历后开始匹配。'}</p>
+    </article>
+    <article class="board-stat board-stat-jobs">
+      <div class="board-stat-top"><span>${icon('grid')}</span><small>当前可看</small></div>
+      <strong>${totals.eligible ?? totals.all ?? 0} 条</strong>
+      <p>较匹配 ${totals.matched ?? 0} 条 · 今日新增 ${totals.fresh ?? 0} 条。</p>
+    </article>
+    <article class="board-stat board-stat-match">
+      <div class="board-stat-top"><span>${icon('spark')}</span><small>匹配判断</small></div>
+      <strong>${aiConfigured ? 'AI + 本地' : '条件匹配'}</strong>
+      <p>${aiStatus}。所有分数都可点开查看原因。</p>
+    </article>`;
+}
+
+function refreshBoardOverview() {
+  const area = $('#board-overview');
+  if (area) area.innerHTML = boardOverview();
+  const context = $('#board-context');
+  if (context) context.textContent = boardContext();
+}
+
+function boardIntent() {
+  const record = activeResumeRecord();
+  const parsed = record?.parsed;
+  const terms = [...(parsed?.titles ?? []), ...(parsed?.cities ?? []), ...(parsed?.regions ?? [])].filter(Boolean);
+  return terms.length ? parsed : state.profile;
+}
+function boardContext() {
+  const label = views[view] || '岗位';
+  const profile = boardIntent();
+  const criteria = [...(profile.titles ?? []), ...(profile.cities ?? []), ...(profile.regions ?? [])].filter(Boolean);
+  const sourceName = source ? (state.sourceNames[source] || state.sources.find((item) => item.id === source)?.name ||
+    state.portals.find((item) => item.id === source)?.name || '所选来源') : '';
+  const terms = [query ? '关键词“' + query + '”' : '', sourceName ? '来源“' + sourceName + '”' : '',
+    stage ? '状态“' + stages[stage] + '”' : '', minimumScore ? minimumScore + ' 分以上' : '',
+    salaryFilter ? salaryFilterLabels[salaryFilter] : ''].filter(Boolean);
+  if (terms.length) return '正在看「' + label + '」中符合' + terms.join('、') + '的岗位。';
+  if (criteria.length) return '正在看「' + label + '」，优先展示符合' + criteria.join('、') + '的岗位。';
+  return '正在看「' + label + '」。先设置求职意向，匹配分和推荐理由会更贴近你。';
+}
+
+function activeFilterItems() {
+  const sourceName = source ? (state.sourceNames[source] || state.sources.find((item) => item.id === source)?.name ||
+    state.portals.find((item) => item.id === source)?.name || '所选来源') : '';
+  return [
+    query && ['关键词', query, 'query'],
+    source && ['来源', sourceName, 'source'],
+    stage && ['跟进', stages[stage], 'stage'],
+    salaryFilter && ['薪资', salaryFilterLabels[salaryFilter], 'salary'],
+    minimumScore && ['匹配分', minimumScore + ' 分以上', 'minimum'],
+  ].filter(Boolean);
+}
+
+function renderActiveFilters() {
+  const area = $('#active-filters');
+  if (!area) return;
+  const items = activeFilterItems();
+  area.innerHTML = items.length ? '<span class="active-filter-label">已选条件</span>' + items.map(([label, value, key]) =>
+    `<button type="button" class="active-filter" data-action="remove-filter" data-filter="${escape(key)}" aria-label="移除${escape(label)}筛选">${escape(label)}：${escape(value)} ${icon('close')}</button>`).join('') : '';
+}
+
+function showBoardNext(text) {
+  const area = $('#board-next');
+  if (!area) return;
+  area.innerHTML = '<span>' + escape(text) + '</span>' + btn('去投递跟进', 'go-tracker', 'flag', 'secondary');
+  area.hidden = false;
+}
+
+function quickFilterButtons() {
+  const items = [
+    ['high-match', '高匹配', minimumScore === '75'],
+    ['salary-fit', '薪资合适', salaryFilter === 'fit'],
+    ['known-salary', '薪资已公开', salaryFilter === 'known'],
+    ['recent', '最近发现', sort === 'recent'],
+  ];
+  return items.map(([key, label, active]) => btn(label, 'quick-filter', '', 'secondary quick-filter',
+    `data-filter="${key}" aria-pressed="${active}"`)).join('');
+}
+
+function refreshQuickFilters() {
+  const active = {
+    'high-match': minimumScore === '75',
+    'salary-fit': salaryFilter === 'fit',
+    'known-salary': salaryFilter === 'known',
+    recent: sort === 'recent',
+  };
+  for (const button of document.querySelectorAll('.quick-filter')) {
+    button.setAttribute('aria-pressed', String(Boolean(active[button.dataset.filter])));
+  }
+}
+
+function syncJobFilterControls() {
+  const values = { 'job-search': query, 'job-source': source, 'job-stage': stage, 'job-salary': salaryFilter, 'job-minimum': minimumScore, 'job-sort': sort };
+  for (const [id, value] of Object.entries(values)) {
+    const control = document.getElementById(id);
+    if (control) control.value = value;
+  }
+}
+
 function renderJobPage() {
   const tracking = page === 'tracker';
+  syncResumeLibrary();
+  ensureActiveResumeSelection();
   const profileForm = $('#profile-form');
-  if (!tracking && profileForm && dirtyProfileModes.has(editorMode)) {
+  if (!tracking && !skipRenderDraftCapture && profileForm && dirtyProfileModes.has(editorMode)) {
     editorDrafts[editorMode] = pendingProfile = readProfile(profileForm);
   }
   const sourceNames = { ...Object.fromEntries([...state.sources, ...state.portals].map((item) => [item.id, item.name])), ...state.sourceNames, manual: '其他手动录入' };
-  const controls = tracking ? btn('导出 Excel','export-xlsx','download','secondary') +
-    (state.collection ? btn('批量导入', 'batch-import', 'upload', 'secondary') : '') + btn('记录岗位', 'manual', 'plus', 'primary') : '';
-  main.innerHTML = (tracking ? header('投递跟进', '查看当前进度和下次跟进日期。', controls, true) : renderMatchStart()) +
-    `<div class="results-layout spaced">
-      <section class="panel pad results-panel" id="match-results" tabindex="-1">
-        <div class="section-top"><div><h2>${tracking ? '投递记录' : desktop ? '岗位看板' : state.collection ? '平台同步的岗位' : '查找结果'}</h2></div>
-          ${tracking || state.collection ? '' : '<div class="actions">' + btn('保存外部岗位', 'manual', 'plus', 'text') +
-            btn('批量回传岗位', 'batch-import', 'upload', 'primary') +
-            (!state.websiteSearch?.domestic && profileReady(state.profile) && state.sources.some((item) => item.enabled) ? syncButton() : '') + '</div>'}</div>
-        ${tracking ? '' : state.collection ? '<section id="collection-status">' + collectionStatus() + '</section>' :
-          `<section class="spaced" id="website-results" aria-label="招聘网站线索">${renderWebsiteResults()}</section>`}
-        ${updateNotice()}
-        ${tracking ? '' : `${state.collection ? '' : '<h3 class="spaced">职位库匹配</h3>'}
-          <div id="match-status">${searching ? searchingMessage : searchSummary()}</div>
-          <div id="result-coverage"></div>`}
-        ${tracking ? '' : '<div id="ranking-toolbar">' + rankingToolbar() + '</div>'}
-        <div class="view-navigation" role="group" aria-label="${tracking?'跟进范围':'岗位范围'}">
-          ${listViews[page].map(([id,label,key])=>btn(label+' <span data-view-count>'+ (totals[key]??0)+'</span>','set-view','','text',
-            'data-view="'+id+'" data-view-total="'+key+'" aria-pressed="'+(id===view)+'"')).join('')}
-        </div>
-        <div class="results-filters" role="group" aria-label="筛选职位">
-          <div class="toolbar results-filter-main">
-            ${field('搜索', input('job-search', query, 'id="job-search" type="search" placeholder="岗位、公司或城市"'))}
-            ${tracking ? field('跟进状态', dropdown('stage', { '': '全部状态', ...stages }, stage, 'id="job-stage"')) :
-              field('岗位来源', dropdown('source', { '': '所有来源', ...sourceNames }, source, 'id="job-source"'))}
-            ${field('排序', dropdown('sort', tracking?{followup:'按跟进日期',recent:'按发现时间'}:{match:'按本地匹配',recent:'按发现时间',
-              ...(state.funnel?.configured?{ai:'按综合匹配分'}:{})}, sort, 'id="job-sort"'))}
-            ${tracking ? '' : btn('更多筛选 <span class="filter-selected-count" hidden></span>','toggle-job-filters','chevron','secondary filter-toggle',`aria-controls="job-extra-filters" aria-expanded="${jobFiltersOpen}"`)}
-          </div>
-          ${tracking ? '' : `<div class="toolbar filter-disclosure" id="job-extra-filters" ${jobFiltersOpen?'':'hidden'}>
-            ${field('跟进状态', dropdown('stage', { '': '全部状态', ...stages }, stage, 'id="job-stage"'))}
-            ${field('薪资', dropdown('salary', { '': '所有薪资', fit: '符合期望薪资', known: '已披露薪资', unknown: '薪资待确认' }, salaryFilter, 'id="job-salary"'))}
-            ${field('匹配分', dropdown('minimum', { '': '所有匹配分', 60: '60 分及以上', 75: '75 分及以上', 90: '90 分及以上' }, minimumScore, 'id="job-minimum"'))}
-          </div>`}
-        </div>
-        <div class="results-status">${btn('清除筛选','clear-filters','','text','id="clear-filters" hidden')}
-          <div class="results-pagination"><p id="count" aria-live="polite"></p>
-            ${tracking ? '' : '<nav class="pagination" data-job-pagination="top" aria-label="上方岗位分页" tabindex="-1" hidden></nav>'}</div>
-        </div>
-        ${tracking ? '<div id="tracker-columns" class="tracker-row tracker-columns" aria-hidden="true" hidden><span>岗位 / 公司</span><span>进度</span><span>下次跟进</span><span>操作</span></div>' : ''}
-        <div id="job-results" aria-live="polite"><p class="muted">正在读取职位…</p></div>
-      </section>
+  const viewNav = listViews[page].map(([id, label, key]) => btn(label + ' <span data-view-count>' + (totals[key] ?? 0) + '</span>', 'set-view', '', 'text',
+    'data-view="' + id + '" data-view-total="' + key + '" aria-pressed="' + (id === view) + '"')).join('');
+  const mainFilters = `<div class="toolbar results-filter-main">
+      ${field('搜索', input('job-search', query, 'id="job-search" type="search" placeholder="岗位、公司或城市"'))}
+      ${tracking ? field('跟进状态', dropdown('stage', { '': '全部状态', ...stages }, stage, 'id="job-stage"')) :
+        field('岗位来源', dropdown('source', { '': '所有来源', ...sourceNames }, source, 'id="job-source"'))}
+      ${field('排序', dropdown('sort', tracking ? { followup: '按跟进日期', recent: '按发现时间' } :
+        { match: '按条件匹配', recent: '按发现时间', ...(state.funnel?.configured ? { ai: '按综合匹配分' } : {}) }, sort, 'id="job-sort"'))}
+      ${tracking ? '' : btn('更多筛选 <span class="filter-selected-count" hidden></span>', 'toggle-job-filters', 'chevron', 'secondary filter-toggle',
+        `aria-controls="job-extra-filters" aria-expanded="${jobFiltersOpen}"`)}
     </div>`;
+  const extraFilters = tracking ? '' : `<div class="toolbar filter-disclosure" id="job-extra-filters" ${jobFiltersOpen ? '' : 'hidden'}>
+      ${field('跟进状态', dropdown('stage', { '': '全部状态', ...stages }, stage, 'id="job-stage"'))}
+      ${field('薪资', dropdown('salary', { '': '所有薪资', ...salaryFilterLabels }, salaryFilter, 'id="job-salary"'))}
+      ${field('匹配分', dropdown('minimum', { '': '所有匹配分', 60: '60 分及以上', 75: '75 分及以上', 90: '90 分及以上' }, minimumScore, 'id="job-minimum"'))}
+    </div>`;
+  const listArea = '<div id="job-results" class="job-results" aria-live="polite"><p class="muted">正在读取职位…</p></div>';
+
+  if (tracking) {
+    main.innerHTML = header('投递跟进', '查看当前进度和下次跟进日期。', btn('返回岗位看板', 'go-board', 'grid', 'text') +
+      btn('导出 Excel', 'export-xlsx', 'download', 'secondary') +
+      (state.collection ? btn('批量导入', 'batch-import', 'upload', 'secondary') : '') + btn('录入岗位', 'manual', 'plus', 'primary'), true) +
+      `<div class="results-layout spaced">
+        <section class="panel pad results-panel" id="match-results" tabindex="-1">
+          <div class="section-top"><div><h2>投递记录</h2></div></div>
+          <div class="view-navigation" role="group" aria-label="跟进范围">${viewNav}</div>
+          <div class="results-filters" role="group" aria-label="筛选职位">${mainFilters}${extraFilters}</div>
+          <div class="results-status">${btn('清除筛选', 'clear-filters', '', 'text', 'id="clear-filters" hidden')}
+            <div class="results-pagination"><p id="count" aria-live="polite"></p></div></div>
+          <div id="tracker-columns" class="tracker-row tracker-columns" aria-hidden="true" hidden><span>岗位 / 公司</span><span>进度</span><span>下次跟进</span><span>操作</span></div>
+          ${listArea}
+        </section>
+      </div>`;
+  } else {
+    const sourceEntry = desktop ? btn('打开招聘网站', 'desktop-browse', 'external', 'text') :
+      '<a class="button text" href="#sources">打开招聘网站</a>';
+    const tabs = `<div class="method-tabs setup-tabs" role="tablist" aria-label="工作台模式">
+      ${btn('上传简历', 'resume-profile', 'upload', 'text', `role="tab" aria-pressed="${jobTab === 'upload'}" aria-controls="setup-workspace"`)}
+      ${btn('手动填写', 'manual-profile', 'target', 'text', `role="tab" aria-pressed="${jobTab === 'manual'}" aria-controls="setup-workspace"`)}
+      ${btn('浏览岗位', 'skip-setup', 'grid', 'text', `role="tab" aria-pressed="${jobTab === 'jobs'}" aria-controls="match-results"`)}
+    </div>`;
+    main.innerHTML = header('岗位匹配', '先确定求职意向，再看哪些岗位值得投。', sourceEntry + btn('录入岗位', 'manual', 'plus', 'primary'), false) +
+      `<div id="board-overview" class="board-overview spaced">${boardOverview()}</div>
+      ${tabs}
+      <div id="setup-workspace" class="setup-workspace spaced" role="tabpanel" ${jobTab === 'jobs' ? 'hidden' : ''}>${renderMatchStart()}</div>
+      <section class="panel pad results-panel" id="match-results" tabindex="-1" role="tabpanel" ${jobTab === 'jobs' ? '' : 'hidden'}>
+          <div class="section-top"><div><h2>岗位看板</h2><p id="board-context">${boardContext()}</p></div>
+            <div class="actions">${!state.websiteSearch?.domestic && profileReady(state.profile) && state.sources.some((item) => item.enabled) ? syncButton() : ''}</div></div>
+          ${updateNotice()}
+          <div id="collection-status" class="board-source-status">${state.collection ? collectionStatus() : ''}</div>
+          <div id="match-status">${searching ? searchingMessage : searchSummary()}</div>
+          <div id="result-coverage"></div>
+          <div id="ranking-toolbar">${rankingToolbar()}</div>
+          <div class="view-navigation" role="group" aria-label="岗位范围">${viewNav}</div>
+          <div class="results-filters" role="group" aria-label="筛选职位">${mainFilters}</div>
+          <div class="quick-filters" role="group" aria-label="常用筛选">${quickFilterButtons()}</div>
+          <div id="active-filters" class="active-filters"></div>
+          ${extraFilters}
+          <div class="results-status">${btn('清除筛选', 'clear-filters', '', 'text', 'id="clear-filters" hidden')}
+            <div class="results-pagination"><p id="count" aria-live="polite"></p>
+              <nav class="pagination" data-job-pagination="top" aria-label="上方岗位分页" tabindex="-1" hidden></nav></div></div>
+          <div id="board-next" class="board-next" role="status" hidden></div>
+          ${listArea}
+        </section>`;
+  }
   if (!tracking) renderMatchEditor();
   void loadJobs();
 }
@@ -252,8 +437,8 @@ function renderJobPage() {
 function renderWebsiteResults() {
   const settings = state.websiteSearch;
   if (!settings) return '';
-  if (!settings.queries.length) return '<h3>到招聘网站查找</h3><p class="form-note">保存至少一个目标城市和岗位后，这里会生成分站搜索。</p>';
-  if (!settings.configured) return '<h3>到招聘网站查找</h3><p class="form-note">点击渠道，按已保存的城市和岗位搜索。打开具体职位后，可用「浏览器导入」带回这里核对并保存。</p>' +
+  if (!settings.queries.length) return '<h3>到招聘网站查找</h3><p class="form-note">保存至少一个目标城市和岗位后，这里会生成各招聘网站的搜索入口。</p>';
+  if (!settings.configured) return '<h3>到招聘网站查找</h3><p class="form-note">点击渠道，按已保存的城市和岗位打开搜索结果。打开具体职位后，请回到来源卡片提取并核对。</p>' +
     '<div class="actions">' + settings.queries.map((item) => anchor(escape(item.name), item.searchUrl, 'secondary')).join('') + '</div>';
   const results = new Map((websiteResults?.items ?? []).map((item) => [item.id, item]));
   return '<h3>国内招聘网站在线查询</h3>' +
@@ -298,45 +483,85 @@ async function searchWebsites() {
 const jobSalaryText = job => job.match?.salary || job.salary?.label || '薪资未提供';
 const jobEducation = requirements => requirements?.education || (requirements?.degree && degreeOptions[requirements.degree]) || '';
 
+function jobDataIssues(job, detail = false) {
+  const issues = [];
+  if (typeof job.preview === 'string' ? !job.preview : !job.description) issues.push('岗位描述缺失');
+  if (job.batchImport && !job.reference) issues.push('原站内容待核对');
+  if (job.stale) issues.push('待重新核验');
+  if (!job.active) issues.push(job.closedAt ? '来源已确认关闭' : '岗位暂不可用');
+  if (job.match?.related) issues.push('求职条件待核对');
+  if (detail) {
+    if (!job.company) issues.push('公司待确认');
+    if (!job.location) issues.push('地点待确认');
+    if (!job.salary?.label && !job.match?.salary) issues.push('薪资待确认');
+    const checked = job.lastVerified || job.firstSeen;
+    if (checked && Date.now() - Date.parse(checked) > 7 * 24 * 60 * 60 * 1000) issues.push('超过 7 天未核验');
+  }
+  return [...new Set(issues)];
+}
+
+function jobEvidenceLine(job, item) {
+  const source = job.sourceName || job.acquisition?.name || '来源未注明';
+  const checked = job.lastVerified ? '来源核验 ' + formatDate(job.lastVerified) : '来源记录 ' + formatDate(job.firstSeen);
+  const evaluated = item?.status === 'done' && item.evaluatedAt ? 'AI 评估 ' + formatDate(item.evaluatedAt) : '';
+  const duplicate = job.links?.length > 1 ? job.links.length + ' 个入口已合并' : '';
+  return [source, checked, evaluated, duplicate].filter(Boolean).join(' · ');
+}
+
+function jobMatchConclusion(job, item) {
+  const score = item?.status === 'done' ? item.score ?? job.match?.score : job.match?.score;
+  if (!Number.isFinite(score)) return ['浏览岗位要求', 'neutral'];
+  if (score >= 85) return ['建议优先看', ''];
+  if (score >= 70) return ['值得对比', ''];
+  if (score >= 55) return ['看清楚再决定', 'warning'];
+  return ['条件差异较大', 'warning'];
+}
+
 function jobCard(job) {
+  const item = rankingRun?.items[job.id];
+  const company = escape(job.company || '公司待补充');
   const title = escape(job.title || '岗位名称待补充');
-  const salary = jobSalaryText(job);
+  const headline = job.company ? company + ' · ' + title : title;
+  const hasSalary = Boolean(job.match?.salary || job.salary?.label);
+  const salary = hasSalary ? escape(jobSalaryText(job)) : '';
   const sourceName = job.sourceName || job.acquisition?.name || '来源未注明';
   const channel = job.batchImport ? '批量导入' : job.browserCapture ? '浏览器导入' : job.manual ? '手动录入' :
     job.acquisition?.name !== sourceName ? job.acquisition?.name : '';
-  const sources = [tag(sourceName, 'neutral', sourceName), channel ? tag(channel, 'neutral', channel) : '',
-    job.links.length > 1 ? tag(job.links.length + ' 个入口', 'neutral') : ''].join('');
-  const followup = job.status !== 'inbox' && stages[job.status] ? tag(stages[job.status], 'neutral') : '';
-  const reminders = [
-    job.batchImport && !job.reference ? tag('原站内容待核对', 'warning') : '',
-    job.stale ? tag('待重新核验', 'warning') : '',
-    !job.active ? tag(job.closedAt ? '来源已确认关闭' : '岗位暂不可用', 'warning') : '',
-    job.match.related ? tag('求职条件待核对', 'warning') : '',
-  ].join('');
+  const [conclusion, conclusionStyle] = jobMatchConclusion(job, item);
+  const issues = jobDataIssues(job);
+  const requirements = job.match.requirements || {};
+  const facts = [job.location, requirements.experience, jobEducation(requirements)].filter(Boolean).map(escape).join(' · ');
   const badgeGroup = (label, tags) => tags ? `<div class="job-tag-group"><span class="job-tag-label">${label}</span><div class="chips job-tag-items">${tags}</div></div>` : '';
-  const company = escape(job.company);
-  const requirements = job.match.requirements;
-  const facts = [job.location, requirements?.experience, jobEducation(requirements)].filter(Boolean).map(escape).join(' · ');
-  const when = [job.lastVerified ? '最近核验 ' + formatDate(job.lastVerified) : '记录时间 ' + formatDate(job.firstSeen),
-    job.nextFollowUp ? '下次跟进 ' + job.nextFollowUp : ''].filter(Boolean).join(' · ');
+  const highlights = [tag(conclusion, conclusionStyle, '按当前求职意向和已核验资料计算'),
+    salary ? tag(job.match?.salary ? '薪资合适' : '薪资已公开', 'neutral') : tag('薪资待确认', 'warning'),
+    workModes[job.workMode] ? tag(workModes[job.workMode], 'neutral') : '',
+    job.reference ? tag('公开页已核对', 'neutral') : '',
+    job.postedAt && Date.now() - Date.parse(job.postedAt) < 7 * 86400000 ? tag('近期发布', 'neutral') : ''].join('');
+  const sources = [tag(sourceName, 'neutral', sourceName), channel ? tag(channel, 'neutral', channel) : '',
+    job.links?.length > 1 ? tag(job.links.length + ' 个入口已合并', 'neutral') : ''].join('');
+  const followup = job.status !== 'inbox' && stages[job.status] ? tag(stages[job.status], 'neutral') : '';
+  const reminders = issues.slice(0, 2).map((issue) => tag(issue, 'warning')).join('');
+  const when = job.nextFollowUp ? '下次跟进 ' + job.nextFollowUp : '';
   const canApply = job.active && job.applyUrl;
   const canContact = job.active && job.contactUrl && job.contactUrl !== job.applyUrl;
+  const favorited = job.status !== 'inbox';
+  const applied = ['applied', 'interview', 'done'].includes(job.status);
+  const attrs = 'data-id="' + escape(job.id) + '"';
   return `<article class="job" data-job-id="${escape(job.id)}">
-    <header class="job-heading"><div class="job-heading-main"><button class="job-title" type="button" data-action="detail" data-id="${escape(job.id)}" title="${title}"><span class="job-title-label">${title}</span></button>
-      <span class="job-salary${salary === '薪资未提供' ? ' muted' : ''}">${escape(salary)}</span></div>
-      <div class="job-card-score">${jobMatchBadge(rankingRun?.items[job.id], job.match.score)}</div></header>
-    <div class="job-summary"><div class="metadata">${company ? `<span class="job-company" title="${company}">${company}</span>` : ''}
-      ${facts ? `<span class="job-location job-facts" title="${facts}">${facts}</span>` : ''}</div></div>
-    <div class="chips job-tags">${badgeGroup('来源', sources)}${badgeGroup('跟进', followup)}${badgeGroup('提醒', reminders)}</div>
+    <header class="job-heading"><div class="job-heading-main"><button class="job-title" type="button" data-action="detail" ${attrs} title="${headline}"><span class="job-title-label">${headline}</span></button>
+      ${salary ? `<span class="job-salary">${salary}</span>` : ''}</div>
+      <div class="job-card-score">${jobMatchBadge(item, job.match.score, job.match)}</div></header>
+    <div class="job-summary"><div class="metadata">${facts ? `<span class="job-location job-facts" title="${facts}">${facts}</span>` : ''}</div></div>
+    <div class="chips job-tags">${badgeGroup('判断', highlights)}${badgeGroup('来源', sources)}${badgeGroup('跟进', followup)}${badgeGroup('提醒', reminders)}</div>
     <div class="rank-result job-ai-summary">${rankingCard(job.id, job.match)}</div>
-    <div class="job-foot"><span class="job-when">${escape(when)}</span>
+    <div class="job-foot"><span class="job-when">${escape(jobEvidenceLine(job, item))}${when ? ' · ' + escape(when) : ''}</span>
       <div class="actions">
-        ${canApply ? anchor('去投递', job.applyUrl, 'primary', 'data-open="apply" data-id="' + escape(job.id) + '"') :
-          anchor('查看原站', job.url, 'primary', 'data-open="view" data-id="' + escape(job.id) + '"')}
-        ${canContact ? anchor('原站沟通', job.contactUrl, 'text', 'data-open="contact" data-id="' + escape(job.id) + '"') : ''}
-        ${job.status === 'inbox' && !job.hidden ? btn('收藏', 'save-job', '', 'text', 'data-id="' + escape(job.trackId) + '"') : ''}
-        ${job.status === 'opened' && !job.hidden ? btn('标记已投递', 'mark-applied', '', 'text', 'data-id="' + escape(job.trackId) + '"') : ''}
-        ${hasCandidateWorkflow() ? btn(job.hidden ? '恢复显示' : '隐藏岗位', 'hide-job', '', 'text', 'data-id="' + escape(job.trackId) + '" data-hidden="' + !job.hidden + '"') : ''}
+        ${canApply ? anchor('去投递', job.applyUrl, 'primary', `data-open="apply" ${attrs} data-confirm="投递"`) :
+          anchor('查看原站', job.url, 'primary', `data-open="view" ${attrs} data-confirm="查看原站"`)}
+        ${canContact ? anchor('原站沟通', job.contactUrl, 'text', `data-open="contact" ${attrs} data-confirm="联系"`) : ''}
+        ${favorited ? '' : btn('收藏', 'save-job', '', 'text', attrs)}
+        ${applied ? '' : btn('标记已投递', 'mark-applied', '', 'text', attrs)}
+        ${btn('删除岗位', 'delete-job', '', 'text resume-remove', attrs)}
       </div></div>
   </article>`;
 }
@@ -350,12 +575,11 @@ function trackingRow(job) {
     <p class="metadata">${escape([job.company,job.location].filter(Boolean).join(' · ')||'岗位资料待补充')}</p></div>
     <div><span class="tracker-cell-label">进度</span>${tag(status,job.hidden||job.status==='done'?'neutral':'')}</div>
     <div class="tracker-date ${due?'tracker-due':''}"><span class="tracker-cell-label">下次跟进</span>${escape(job.nextFollowUp||'未安排')}${due?tag('已到期','warning'):''}</div>
-    <div class="actions">${job.hidden ? btn('恢复','hide-job','','text','data-id="'+escape(job.trackId)+'" data-hidden="false"') :
-      btn('更新跟进','edit-tracking','','text',attrs)}</div></article>`;
+    <div class="actions">${btn('更新跟进','edit-tracking','','text',attrs)}</div></article>`;
 }
 async function loadJobs() {
   const token = ++resultVersion;
-  const params = new URLSearchParams({ q: query, view, source, status: stage, sort, page: pageIndex });
+  const params = new URLSearchParams({ q: query, view, source, status: stage, sort, page: pageIndex, limit: pageSize });
   const isJobBoard = page === 'jobs';
   if (isJobBoard) {
     params.set('salary', salaryFilter);
@@ -367,6 +591,9 @@ async function loadJobs() {
     ({ totals, items: visibleJobs } = result);
     pageIndex = result.page;
     refreshViewNavigation();
+    refreshBoardOverview();
+    renderActiveFilters();
+    refreshQuickFilters();
     const filtered=query||source||stage||(isJobBoard&&(salaryFilter||minimumScore));
     $('#clear-filters').hidden = !filtered;
     const extraCount = $('.filter-selected-count');
@@ -388,31 +615,33 @@ async function loadJobs() {
       (view==='due'?'没有到期待跟进的岗位':view==='hidden'?'没有隐藏的岗位':'还没有跟进记录') : view === 'fresh' ? '今天暂无发现' : '暂无可显示的岗位';
     const emptyText = filtered ? '可以清除筛选再查看。' : noCriteria ? '导入简历或填写岗位、城市、薪资。' : page === 'tracker' ?
       (view==='due'?'在岗位详情中设置下次跟进日期，到期后会出现在这里。':view==='hidden'?'隐藏后可以在这里恢复。':'从岗位看板收藏，或记录你在其他渠道找到的岗位。') :
-      view === 'collected' && desktop ? '看板还没有岗位。点击上方「打开招聘网站」挑选原站，浏览到合适岗位后点「提取当前页岗位」保存。' :
+      view === 'collected' && desktop ? '看板还没有岗位。到「来源与账号」打开招聘网站，找到岗位后从来源卡片提取保存。' :
       view === 'collected' ? '当前没有平台取得且符合条件的岗位。同步状态见上方。' :
-      view === 'domestic' ? '当前没有已获取且符合条件的国内岗位。在线查询的状态见上方。' :
-      isMatching ? (state.lastSync?.failed ? '部分或全部来源同步失败，请在「来源与同步」查看原因。' : '可使用上方的招聘网站搜索。') :
-      state.lastSync?.failed ? '可在「来源与同步」查看失败原因，或先从招聘原站保存岗位。' :
+      view === 'domestic' ? '当前没有已获取且符合条件的国内岗位。在线查询的状态见「来源与账号」。' :
+      isMatching ? (state.lastSync?.failed ? '部分或全部来源同步失败，请在「来源与账号」查看原因。' : '可到「来源与账号」打开招聘网站，或检查当前筛选。') :
+      state.lastSync?.failed ? '可在「来源与账号」查看失败原因，或先从招聘原站保存岗位。' :
       state.sources.length ? '你可以刷新已接入的来源，或添加从原站找到的岗位。' : '添加真实企业职位源，或粘贴你在招聘原站找到的岗位链接。';
-    const browseAction = desktop ? btn('打开招聘网站找岗位','desktop-browse','','secondary') : '<a class="button secondary" href="#sources">查找招聘来源</a>';
+    const browseAction = '<a class="button secondary" href="#sources">打开招聘网站</a>';
     const emptyAction = filtered ? btn('清除筛选','clear-filters','','secondary') : isMatching ? (noCriteria ? btn('设置求职条件', 'jump-methods', '', 'secondary') : browseAction) :
-      page === 'tracker' ? (view==='tracked'?btn('记录岗位', 'manual', 'plus'):btn('查看全部跟进','set-view','','secondary','data-view="tracked"')) : browseAction;
+      page === 'tracker' ? (view==='tracked'?btn('录入岗位', 'manual', 'plus'):btn('查看全部跟进','set-view','','secondary','data-view="tracked"')) : browseAction;
+    const sizeControl = `<label class="page-size">每页 <select data-page-size aria-label="每页显示条数">${options({ 5: '5', 10: '10', 15: '15', 20: '20' }, pageSize)}</select> 条</label>`;
     const pageButtons = result.pages > 1 ? `${btn('上一页', 'prev', '', 'secondary', result.page === 1 ? 'disabled' : '')}
       <span>第 ${result.page} / ${result.pages} 页</span>${btn('下一页', 'next', '', 'secondary', result.page === result.pages ? 'disabled' : '')}` : '';
+    const pager = sizeControl + pageButtons;
     if (isJobBoard) {
       const topPages = $('[data-job-pagination="top"]');
-      const pageKey = `${result.page}/${result.pages}`;
+      const pageKey = `${result.page}/${result.pages}/${pageSize}`;
       if (topPages.dataset.pages !== pageKey) {
         topPages.dataset.pages = pageKey;
-        topPages.innerHTML = pageButtons;
-        topPages.hidden = !pageButtons;
+        topPages.innerHTML = pager;
+        topPages.hidden = false;
       }
       if (result.items.length) {
-        renderJobResults(result, pageButtons ? `<span class="pagination-count">${countText}</span>${pageButtons}` : '');
+        renderJobResults(result, `<span class="pagination-count">${countText}</span>${pager}`);
         return;
       }
     }
-    const pagination = pageButtons ? `<div class="pagination">${pageButtons}</div>` : '';
+    const pagination = `<div class="pagination">${pager}</div>`;
     const container = $('#job-results');
     const formerFocus=document.activeElement.closest('[data-job-id]');
     const focusJob=formerFocus?.dataset.jobId;
@@ -420,6 +649,15 @@ async function loadJobs() {
     container.innerHTML = result.items.length ? result.items.map(trackingRow).join('') + pagination :
       `<div class="empty"><div class="empty-icon">${icon('radar')}</div><h3>${emptyTitle}</h3><p>${emptyText}</p>${emptyAction}</div>`;
     if(focusJob && focusAction) $(`[data-job-id="${CSS.escape(focusJob)}"] [data-action="${CSS.escape(focusAction)}"]`,container)?.focus({preventScroll:true});
+    if (page === 'tracker' && pendingTrackerFocus) {
+      const target = $(`[data-job-id="${CSS.escape(pendingTrackerFocus)}"]`, container);
+      if (target) {
+        jumpTo(target);
+        $('[data-action="edit-tracking"]', target)?.focus({ preventScroll: true });
+        notify('已带入岗位信息，可更新跟进。');
+      }
+      pendingTrackerFocus = null;
+    }
   } catch (error) {
     if (token === resultVersion && $('#job-results')) $('#job-results').textContent = '读取职位失败。' + error.message;
   }
@@ -432,7 +670,7 @@ function renderJobResults(result, pageButtons) {
       '<nav class="pagination" data-job-pagination="bottom" aria-label="下方岗位分页" hidden></nav>';
   }
   const controls = $('[data-job-pagination="bottom"]', container);
-  const pages = `${result.page}/${result.pages}/${result.count}`;
+  const pages = `${result.page}/${result.pages}/${result.count}/${pageSize}`;
   if (controls.dataset.pages !== pages) {
     controls.dataset.pages = pages;
     controls.innerHTML = pageButtons;
@@ -471,22 +709,32 @@ function renderJobResults(result, pageButtons) {
 }
 
 function rankingStatus(id, item) {
-  if (item?.status === 'local') return '<p class="muted rank-message">' + escape(item.reason || '当前使用本地匹配结果。') + '</p>';
+  if (item?.status === 'local') {
+    const reason = item.reason || '当前使用条件匹配结果。';
+    const message = /额度|quota|本地匹配|条件匹配/i.test(reason) ? '当前使用条件匹配结果（服务商额度不足）。' : reason;
+    return '<p class="muted rank-message">' + escape(message) + '</p>';
+  }
   if (!item) return '';
   if (item.status === 'pending') return '<p class="muted">' + (rankingRun.status === 'running' ? 'AI 深度评估中…' : 'AI 评估已暂停') + '</p>';
-  if (item.status === 'failed') return '<div class="rank-failed"><p class="notice warning"><span class="rank-message">AI ' + escape(item.error) + '，本地匹配结果仍可使用。</span></p>' +
-    (rankingRun.status !== 'running' ? btn('重试评估', 'retry-ranking', '', 'text', 'data-id="' + escape(id) + '"') : '') + '</div>';
+  if (item.status === 'failed') {
+    const hint = { quota: '服务商额度不足', config: '模型配置或权限错误', service: '评估服务暂不可用' }[item.code] || '评估未完成';
+    const detail = (item.error === '评估服务暂不可用' ? '旧记录未保留具体原因，请重试评估' : item.error || '未返回原因').replace(/[。.]+$/, '');
+    return '<div class="rank-failed"><p class="notice warning"><span class="rank-message">AI 评估失败：' + escape(hint) + ' · ' + escape(detail) + '。条件匹配结果仍可使用。</span></p>' +
+      (rankingRun.status !== 'running' ? btn('重试评估', 'retry-ranking', '', 'text', 'data-id="' + escape(id) + '"') : '') + '</div>';
+  }
   return '';
 }
 
 const rankingLines = (value) => Array.isArray(value) ? [...new Set(value.filter(line => typeof line === 'string').map(line => line.trim()).filter(Boolean))] : [];
 
-function jobMatchBadge(item, localScore) {
+function jobMatchBadge(item, localScore, match) {
   const ai = item?.status === 'done';
   const score = ai || item?.status === 'local' ? item.score ?? localScore : localScore;
   if (!Number.isFinite(score)) return '';
-  const label = ai ? 'AI 匹配' : '本地匹配';
-  return `<div class="job-match"><span class="tag match-score job-match-badge"><span class="job-match-label">${label}</span> <strong class="job-match-value">${score}%</strong></span></div>`;
+  const label = ai ? 'AI 匹配' : '条件匹配';
+  const basis = (match?.dimensions ?? []).map((dimension) => dimension.label);
+  const hint = basis.length ? `依据 ${basis.length} 项条件：${basis.join('、')}` : '';
+  return `<div class="job-match"><span class="tag match-score job-match-badge"${hint ? ` title="${escape(hint)}"` : ''}><span class="job-match-label">${label}</span> <strong class="job-match-value">${score}%</strong></span></div>`;
 }
 
 function rankingCard(id, match = {}) {
@@ -537,17 +785,14 @@ function rankingToolbar() {
     btn(rankingRun?.status === 'paused' ? '恢复 AI 精排' : '开始 AI 精排', 'start-ranking', 'spark', 'secondary');
   const status = state.funnel.configured ?
     'AI 精排' + (count.length ? ' · 已处理 ' + done + '/' + count.length + ' 条' : '') +
-    (typeof totals.eligible==='number' ? ' · ' + totals.eligible + ' 条通过本地初筛' : '') +
+    (typeof totals.eligible==='number' ? ' · ' + totals.eligible + ' 条通过条件初筛' : '') +
     ' · AI 分数、亮点和待核对事项将逐条更新。' :
-    '当前使用本地匹配。AI 精排需配置模型服务。';
-  const quota = state.funnel.cap ? Math.round((state.funnel.usage || 0) / state.funnel.cap * 100) : 0;
+    '当前使用条件匹配。AI 精排需配置模型服务。';
   return '<div class="actions spaced">' +
     (state.funnel.configured ? run : btn('配置模型', 'model-config', '', 'text')) +
     (state.funnel.consent ? btn('撤销 AI 评估授权', 'revoke-ranking', '', 'text') : '') + '</div>' +
     '<p class="form-note" role="status">' + escape(status) +
-    (label && state.funnel.configured ? '<span class="rank-model">当前模型：' + escape(label) + '</span>' : '') +
-    (state.funnel.configured && quota >= 100 ? '<span class="rank-model quota-warn">今日额度已用尽，评估已回落本地匹配；可在「AI 模型」页启用其他模型继续。</span>'
-      : state.funnel.configured && quota >= 80 ? '<span class="rank-model quota-warn">今日额度已用 ' + quota + '%，临近上限，建议更换模型。</span>' : '') + '</p>';
+    (label && state.funnel.configured ? '<span class="rank-model">当前模型：' + escape(label) + '</span>' : '') + '</p>';
 }
 
 function collectionStatus() {
@@ -555,13 +800,9 @@ function collectionStatus() {
   const ready = sources.filter((item) => item.ready);
   const status = active ? '正在同步' : last?.status === 'interrupted' ? '上次同步中断，可重新同步。' :
     last ? '最近同步 ' + formatDate(last.finishedAt, true) : '尚未同步';
-  if (desktop) return '<div class="actions spaced">' + btn('打开招聘网站', 'desktop-browse', '', 'primary') +
-    btn('提取当前页岗位', 'desktop-capture', '', 'secondary') +
-    (ready.length ? btn(active ? '同步中…' : '同步授权来源', 'collect-jobs', 'refresh', 'text', active ? 'disabled' : '') : '') +
-    '</div><p class="form-note board-hint">在内置浏览器中搜索并打开岗位，点「提取当前页岗位」核对保存后，岗位就会出现在下方看板。</p>' +
-    (ready.length ? '<p class="form-note" role="status">' + escape(status) + '</p>' : '');
-  return '<div class="actions spaced">' + (ready.length ? btn(active ? '同步中…' : '同步岗位', 'collect-jobs', 'refresh', 'primary', active ? 'disabled' : '') :
-    '<a class="button primary" href="#sources">查看来源设置</a>') + '</div><p class="form-note" role="status">' +
+  const action = ready.length ? btn(active ? '同步中…' : '同步授权来源', 'collect-jobs', 'refresh', 'text', active ? 'disabled' : '') :
+    '<a class="button text" href="#sources">查看来源设置</a>';
+  return '<div class="actions">' + action + '</div><p class="form-note" role="status">' +
     escape(ready.length ? ready.map((item) => item.name).join('、') + ' · ' + status :
       sources.length ? '授权岗位 API 等待你确认发送搜索条件。' : '尚未配置可自动同步的国内数据源。') + '</p>' +
     (last?.results?.length ? '<ul>' + last.results.map((item) => '<li>' + escape(item.name + ' · ' + (item.error ||
@@ -610,6 +851,7 @@ function connectRanking() {
     else if (rankingRun?.profileId === event.profileId) rankingRun.items[event.id] = event.item;
     const toolbar = $('#ranking-toolbar');
     if (toolbar) toolbar.innerHTML = rankingToolbar();
+    refreshBoardOverview();
     for (const card of document.querySelectorAll('[data-job-id]')) {
       if (!event.id || event.id === card.dataset.jobId) {
         const area = $('.rank-result', card);
@@ -617,7 +859,7 @@ function connectRanking() {
           const { jobId } = card.dataset;
           const match = visibleJobs.find(job => job.id === jobId)?.match;
           const score = $('.job-card-score', card);
-          if (score) score.innerHTML = jobMatchBadge(rankingRun?.items[jobId], match?.score);
+          if (score) score.innerHTML = jobMatchBadge(rankingRun?.items[jobId], match?.score, match);
           area.innerHTML = rankingCard(jobId, match);
         }
       }
@@ -627,7 +869,7 @@ function connectRanking() {
       const id = detail.dataset.rankingDetail;
       const match = currentDialogJob.match;
       const score = $('.job-detail-score', dialog);
-      if (score) score.innerHTML = jobMatchBadge(rankingRun?.items[id], match.score);
+      if (score) score.innerHTML = jobMatchBadge(rankingRun?.items[id], match.score, match);
       detail.innerHTML = rankingDetail(id, match);
     }
     reorderRankedCards();
@@ -671,7 +913,7 @@ async function startJobRanking() {
   if (!counts.acquired || !counts.eligible) {
     currentDialogJob = null;
     showDialog('AI 岗位精排', counts.acquired ? `<p>已导入 ${counts.acquired} 条岗位。当前没有岗位通过本地初筛。</p>
-      <p>查看已导入岗位的匹配说明，或调整求职方向的城市、薪资和排除条件。</p>
+      <p>查看已导入岗位的匹配说明，或调整求职意向的城市、薪资和排除条件。</p>
       <div class="actions">${btn('查看已导入岗位', 'account-jobs', '', 'primary')}</div>` :
       '<p>岗位库还没有可精排的岗位。先从原站提取并保存一条岗位，或同步已授权来源，再回来开始精排。</p><div class="actions"><a class="button primary" href="#sources">前往招聘来源</a></div>');
     return;
@@ -683,8 +925,10 @@ async function startJobRanking() {
   });
 }
 function coverageSummary(coverage) {
-  const areas = [...state.profile.cities, ...state.profile.regions];
-  const terms = [areas.length ? '地点：' + areas.join('、') : '', coverage.titles.length ? '岗位：' + coverage.titles.join('、') : ''].filter(Boolean);
+  const profile = boardIntent();
+  const areas = [...(profile.cities ?? []), ...(profile.regions ?? [])];
+  const titles = profile.titles?.length ? profile.titles : coverage.titles;
+  const terms = [areas.length ? '地点：' + areas.join('、') : '', titles.length ? '岗位：' + titles.join('、') : ''].filter(Boolean);
   const criteria = terms.length ? '<p class="metadata match-criteria"><span class="criteria-label">匹配条件</span>' + escape(terms.join(' · ')) + '</p>' : '';
   if (view === 'domestic' || view === 'collected') return criteria;
   const geographic = coverage.outsideTarget ? coverage.automatic + ' 条已同步岗位中，' + coverage.outsideTarget + ' 条不在目标地点。' : '';
@@ -704,39 +948,42 @@ function updateDue() {
 
 
 function renderMatchStart() {
-  const profile = pendingProfile ?? state.profile;
   const enabled = state.sources.filter((item) => item.enabled);
-  const saved=profileReady(state.profile);
-  const criteria=[...[state.profile.titles.join('、'),state.profile.cities.join('、')].filter(Boolean),
-    state.profile.minSalary ? '薪资从 '+state.profile.minSalary.toLocaleString('zh-CN')+' '+state.profile.currency+'/'+(state.profile.period==='year'?'年':'月') : ''];
+  const saved = profileReady(state.profile);
+  const criteria = [...[state.profile.titles.join('、'), state.profile.cities.join('、')].filter(Boolean),
+    state.profile.minSalary ? '薪资从 ' + state.profile.minSalary.toLocaleString('zh-CN') + ' ' + state.profile.currency + '/' + (state.profile.period === 'year' ? '年' : '月') : ''];
+  const full = resumeLibrary.length >= 5;
+  const uploadVisible = jobTab === 'upload' && !full;
   return `<section class="match-start" id="match-start" aria-labelledby="match-heading">
-    <header class="workspace-heading"><div><h1 id="match-heading" tabindex="-1">岗位匹配</h1><p>查看本地初筛结果，再用 AI 核对匹配细节。</p></div></header>
-    <div class="method-tabs" role="group" aria-label="匹配方式">
-      ${btn('<span><strong>上传简历</strong><small>识别经历与技能，再核对求职条件</small></span>','resume-profile','upload','text','aria-pressed="false" aria-controls="resume-intake match-editor"')}
-      ${btn('<span><strong>手动填写</strong><small>直接设置岗位、地点和薪资</small></span>','manual-profile','target','text','aria-pressed="false" aria-controls="match-editor"')}
-    </div>
-    <details id="profile-panel" class="profile-panel" ${!saved||editorMode?'open':''}><summary><span><strong>${saved?escape(state.profile.name):'求职方向'}</strong>
-      <small>${saved?escape(criteria.filter(Boolean).join(' · ')||'查看简历和求职意向'):'导入简历，或手动填写目标岗位、地点和薪资'}</small></span><span class="profile-panel-action"><span id="profile-unsaved" class="profile-unsaved" ${profileHasEdits()?'':'hidden'}>有未保存的修改</span> ${saved?'查看与修改':'设置方向'} ${icon('chevron')}</span></summary>
-      <div id="selected-resume">${selectedResumeCard()}</div>
-      <div id="import-status" class="inline-status" role="status" hidden></div>
-      <section class="resume-intake" id="resume-intake" aria-label="简历文件">
+    <header class="workspace-heading compact"><div><h2 id="match-heading" tabindex="-1">${jobTab === 'manual' ? '在线填写简历' : '上传简历'}</h2>
+      <p>${jobTab === 'manual' ? '填写一份在线简历，可保存草稿，下次继续。' : '上传后逐份核对并解析资料。'}</p></div></header>
+    <details id="profile-panel" class="profile-panel" ${jobTab !== 'jobs' || (!boardSetupDismissed && !saved) ? 'open' : ''}><summary><span><strong>${jobTab === 'jobs' && saved ? escape(state.profile.name) : jobTab === 'manual' ? '在线填写简历' : '上传简历'}</strong>
+      ${jobTab === 'jobs' && saved ? '<small>' + escape(criteria.filter(Boolean).join(' · ') || '查看简历和求职意向') + '</small>' : jobTab === 'manual' ? '<small>填写简历后可保存草稿，完成后转为正式简历</small>' : ''}</span><span class="profile-panel-action"><button type="button" id="profile-unsaved" class="profile-unsaved" data-action="locate-unsaved" ${profileHasEdits() ? '' : 'hidden'}>有未保存的修改</button> ${jobTab === 'jobs' ? saved ? '查看与修改' : '设置求职意向' : ''} ${icon('chevron')}</span></summary>
+      <section class="resume-intake" id="resume-intake" aria-label="简历文件" ${uploadVisible ? '' : 'hidden'}>
         <form data-form="resume" id="resume-form">
-          <label class="resume-drop file-picker" id="resume-drop"><input type="file" name="resumeFile" accept="${resumeFormats}" aria-describedby="resume-format-hint" aria-label="选择简历文件" ${resumeReading?'disabled':''}>
-            <span class="resume-drop-icon">${icon('upload')}</span><strong id="resume-upload-label">点击选择或拖放简历</strong>
-            <small id="resume-format-hint">PDF、DOCX、XLSX、CSV、TSV、PPTX、TXT、Markdown、HTML 或图片，单文件最大 8 MB</small></label>
-          <details class="setup-disclosure resume-paste" ${resumePaste?'open':''}><summary>改用粘贴文字</summary>
-            ${field('简历文字', textArea('resumeText', resumePaste, 'rows="5" maxlength="100000" placeholder="粘贴简历正文，可包含工作经历、教育与技能"'))}
-            <div class="actions"><button class="button secondary" type="submit" ${resumeReading?'disabled':''}>解析粘贴内容</button></div>
-          </details>
+          <label class="resume-drop file-picker" id="resume-drop"><input type="file" name="resumeFile" accept="${resumeFormats}" multiple aria-describedby="resume-format-hint" aria-label="上传或拖入简历，最多 5 份" ${resumeReading ? 'disabled' : ''}>
+            <span class="resume-drop-icon">${icon('upload')}</span><strong id="resume-upload-label">点击上传或拖入简历</strong>
+            <small id="resume-format-hint">一次最多 5 份；PDF、DOCX、XLSX、CSV、TSV、PPTX、TXT、Markdown、HTML 或图片，单文件最大 8 MB</small></label>
         </form>
       </section>
+      <form data-form="resume-paste" id="resume-paste-form" class="resume-paste-card" ${uploadVisible ? '' : 'hidden'}>
+        <details class="resume-paste" ${resumePaste ? 'open' : ''}><summary><strong>改用粘贴文字</strong><small>没有文件时，可直接粘贴简历正文</small></summary>
+          <div class="resume-paste-body">${field('简历文字', textArea('resumeText', resumePaste, 'rows="5" maxlength="100000" placeholder="粘贴简历正文，可包含工作经历、教育与技能"'))}
+          <div class="actions"><button class="button secondary" type="submit" ${resumeReading ? 'disabled' : ''}>解析粘贴内容</button></div></div>
+        </details>
+      </form>
+      ${renderResumeLibrary(currentLibrarySource())}
+      <div id="selected-resume">${selectedResumeCard()}</div>
+      <div id="import-status" class="inline-status" role="status" hidden></div>
     ${desktop || state.websiteSearch?.domestic ? '' : `<div class="match-sources"><span>${enabled.length ? '已启用 ' + enabled.length + ' 个职位源' : '当前未启用自动同步源'}<small>${enabled.length ? escape(enabled.map((item) => item.name).join('、')) : '请在「来源与同步」选择想自动查找的企业。'}</small></span>
       <a href="#sources" class="button text">查看接入来源 ${icon('chevron')}</a></div>`}
-    <section id="profile-progress" class="profile-progress" aria-label="求职资料完成度">
-      <div class="profile-progress-title"><strong>资料完成度 <span class="profile-percent"></span></strong><span class="profile-progress-count"></span></div>
-      <progress value="0" max="100" aria-label="求职资料完成度"></progress>
+    <section id="profile-progress" class="profile-progress" aria-label="求职简历完成度" hidden>
+      <div class="profile-progress-title"><strong><span id="profile-progress-label">求职简历完成度</span> <span class="profile-percent"></span></strong><span class="profile-progress-count"></span></div>
+      <progress value="0" max="100" aria-label="求职简历完成度"></progress>
+      <p class="profile-library-summary" role="status"></p>
       <p class="profile-missing" role="status"></p>
-      ${btn('补充资料', 'complete-profile', '', 'secondary')}
+      <p class="profile-progress-hint">补齐这些资料后，匹配分更准，AI 也能说明为什么适合你。</p>
+      ${btn('补充资料', 'complete-profile', 'spark', 'profile-complete-button')}
     </section>
     <div id="match-editor"></div></details>
   </section>`;
@@ -744,9 +991,9 @@ function renderMatchStart() {
 function profileSelector(profile) {
   return `<div class="actions setup-switch">${state.profiles.length > 1 ? dropdown('profile-id',
     Object.fromEntries(state.profiles.map((item) => [item.id, item.name])), state.profile.id,
-    'id="profile-switch" aria-label="切换求职方向"') : ''}
+    'id="profile-switch" aria-label="切换求职意向"') : ''}
     ${profile.id === '' ? btn('取消新建', 'cancel-profile', '', 'text') :
-      profileReady(state.profile) ? btn('新建求职方向', 'new-profile', 'plus', 'text') : ''}</div>`;
+      profileReady(state.profile) ? btn('新建求职意向', 'new-profile', 'plus', 'text') : ''}</div>`;
 }
 
 function dutyList(duties) {
@@ -934,6 +1181,631 @@ function profileMissing(profile) {
   ].filter(([, , complete]) => !complete);
 }
 
+function blankProfile() {
+  return {
+    id: '', name: '', personName: '', currentRole: '', gender: '', personalAge: '', phone: '', email: '',
+    socialAccounts: [], birthDate: '', residence: '', education: '', educationDetails: '', years: null,
+    yearsSource: '', skills: [], skillLines: [], workHistory: [], careerSummary: '', projectExperience: '',
+    capabilities: [], resumeAchievements: [], resumeIntent: [], resumeSections: [], resumeSource: '',
+    titles: [], cities: [], districts: [], regions: [], remote: 'any', type: '', maxDegree: '', minMatch: 0,
+    minSalary: 0, maxSalary: 0, currency: 'CNY', period: 'month', excluded: [], blockedTerms: [],
+    showUncertain: true, industry: '', availability: '', jobStatus: '', matchBasis: 'manual', source: 'manual',
+  };
+}
+const linkedResumeIds = () => pendingResumeIds ?? state.profile.resumeIds ?? [];
+const isManualResumeRecord = (record) => record?.source === 'manual' || record?.parsed?.source === 'manual';
+const currentLibrarySource = () => jobTab === 'manual' ? 'manual' : 'upload';
+function resumeCompletion(record) {
+  const parsed = record?.parsed ?? {};
+  const missing = profileMissing(parsed);
+  return { percent: Math.round((6 - missing.length) * 100 / 6), missing };
+}
+const activeResumeRecord = () => resumeLibrary.find((item) => item.id === activeResumeId) ?? null;
+function visibleResumeRecords(source = 'all') {
+  const query = resumeLibraryQuery.trim().toLowerCase();
+  const linked = linkedResumeIds();
+  return resumeLibrary.filter((record) => {
+    if (source === 'manual' && !isManualResumeRecord(record)) return false;
+    if (source === 'upload' && isManualResumeRecord(record)) return false;
+    if (resumeLibraryFilter === 'linked' && !linked.includes(record.id)) return false;
+    if (resumeLibraryFilter === 'unlinked' && linked.includes(record.id)) return false;
+    if (!query) return true;
+    const titles = (record.parsed?.titles ?? []).join(' ');
+    return (record.name + ' ' + titles).toLowerCase().includes(query);
+  });
+}
+function resumeFormatLabel(record) {
+  if (record?.source === 'manual' || record?.parsed?.source === 'manual') return '在线表单';
+  const name = String(record?.name ?? '');
+  const ext = name.includes('.') ? name.split('.').pop() : '';
+  return ext ? ext.toUpperCase().slice(0, 8) : '文件';
+}
+function renderResumeLibrary(source = 'all') {
+  const linked = linkedResumeIds();
+  const formalCount = resumeLibrary.filter((item) => item.source !== 'manual' || item.status !== 'draft').length;
+  const drafts = resumeLibrary.filter((item) => item.source === 'manual' && item.status === 'draft');
+  const title = source === 'manual' ? '在线简历' : source === 'upload' ? '上传的简历' : '简历资料库';
+  const allRecords = visibleResumeRecords(source);
+  const draftView = source === 'manual' && drafts.length > 0;
+  const pageCount = Math.max(1, Math.ceil(allRecords.length / resumeLibraryPageSize));
+  resumeLibraryPage = Math.min(resumeLibraryPage, pageCount);
+  const records = draftView ? allRecords.slice((resumeLibraryPage - 1) * resumeLibraryPageSize, resumeLibraryPage * resumeLibraryPageSize) : allRecords;
+  const pagination = draftView && pageCount > 1 ? `<div class="resume-library-pagination">${btn('上一页', 'resume-lib-page-prev', '', 'text', resumeLibraryPage <= 1 ? 'disabled' : '')}
+    <span>${resumeLibraryPage} / ${pageCount}</span>${btn('下一页', 'resume-lib-page-next', '', 'text', resumeLibraryPage >= pageCount ? 'disabled' : '')}
+    <label>每页 <select data-resume-page-size>${options({10:'10',15:'15',20:'20',25:'25'}, resumeLibraryPageSize)}</select> 条</label></div>` : '';
+  const header = `<div class="section-top"><div><h3>${title}</h3><p>${source === 'manual' ? '草稿不限数量；点选后可继续填写。' : '点选简历可切换当前用于岗位匹配的简历。'}</p></div>
+    <div class="actions"><span class="resume-library-count">正式 ${formalCount} / 5</span>${drafts.length ? `<span class="resume-library-count">草稿 ${drafts.length}</span>` : ''}${resumeLibrary.length > 1 ? btn('清空全部', 'clear-all-resumes', '', 'text resume-remove') : ''}${source === 'manual' ? btn('新建在线简历', 'new-manual-resume', 'plus', 'secondary') : ''}</div></div>
+    <div class="resume-library-tools">
+      <input id="resume-library-search" type="search" value="${escape(resumeLibraryQuery)}" placeholder="搜索简历名称或目标岗位" aria-label="搜索简历资料库">
+      <select id="resume-library-filter" aria-label="筛选简历资料库">
+        <option value="all" ${resumeLibraryFilter === 'all' ? 'selected' : ''}>全部简历</option>
+        <option value="linked" ${resumeLibraryFilter === 'linked' ? 'selected' : ''}>当前用于匹配</option>
+        <option value="unlinked" ${resumeLibraryFilter === 'unlinked' ? 'selected' : ''}>其他简历</option>
+      </select>
+    </div>`;
+  const columns = '<div class="resume-library-columns" aria-hidden="true"><span>简历信息</span><span>完成度</span><span>操作</span></div>';
+  if (!resumeLibrary.length) return '<div id="resume-library" hidden></div>';
+  if (!records.length) return `<section class="resume-library" id="resume-library">${header}${columns}<p class="muted">${source === 'manual' ? '还没有符合条件的在线简历，试试其他关键词或筛选条件。' : '没有符合条件的上传简历，试试其他关键词或筛选条件。'}</p></section>`;
+  return `<section class="resume-library" id="resume-library">${header}${columns}<div class="resume-library-list">${records.map((record, index) => {
+    const { percent, missing } = resumeCompletion(record);
+    const selected = linked.includes(record.id);
+    const manual = isManualResumeRecord(record);
+    const format = resumeFormatLabel(record);
+    const updated = record.updatedAt ? formatDate(record.updatedAt, true) : '';
+    const intent = (record.parsed?.titles ?? []).slice(0, 2).join('、') || '未填写目标岗位';
+    const missingNames = missing.map(([label]) => label).join('、');
+    const canUp = index > 0;
+    const canDown = index < records.length - 1;
+    return `<article class="resume-library-item ${selected ? 'is-selected' : ''} ${record.pinned ? 'is-pinned' : ''}" data-resume-id="${escape(record.id)}">
+      <button type="button" class="resume-library-select" role="radio" aria-checked="${selected}" data-action="select-resume-lib" data-id="${escape(record.id)}" aria-label="${selected ? '当前用于岗位匹配的简历' : '选择这份简历用于岗位匹配'}">
+        <span class="resume-library-name"><span class="resume-radio" aria-hidden="true"></span><strong>${escape(record.name)}</strong>${tag(manual ? '在线填写' : '上传简历', 'neutral')}${tag(format, 'neutral')}${selected ? tag('用于匹配') : ''}${manual && record.status === 'draft' ? tag('草稿', 'warning') : ''}${record.pinned ? tag('已置顶') : ''}</span>
+        <span class="resume-library-meta">${updated ? '更新 ' + escape(updated) + ' · ' : ''}${escape(intent)}</span>
+      </button>
+      <div class="resume-library-progress" title="${escape(missingNames || '资料齐全')}">
+        <div class="resume-progress-track"><i style="width:${percent}%"></i></div>
+        <span><b>${percent}%</b> · ${missing.length ? `还差 ${missing.length} 项：${escape(missingNames)}` : '资料齐全'}</span>
+      </div>
+      <div class="actions resume-library-actions">
+        ${manual ? btn('继续填写', 'select-resume-lib', '', 'secondary', `data-id="${escape(record.id)}"`) : ''}
+        ${btn('预览', 'preview-resume-lib', '', 'text', `data-id="${escape(record.id)}"`)}
+        ${btn('创建定时任务', 'create-schedule-from-resume', 'clock', 'text', `data-id="${escape(record.id)}"`)}
+        ${btn(record.pinned ? '取消置顶' : '置顶', 'pin-resume', 'pin', 'text', `data-id="${escape(record.id)}"`)}
+        ${btn('上移', 'move-resume-up', 'up', 'text', `data-id="${escape(record.id)}" ${canUp ? '' : 'disabled'}`)}
+        ${btn('下移', 'move-resume-down', 'down', 'text', `data-id="${escape(record.id)}" ${canDown ? '' : 'disabled'}`)}
+        ${btn('移除', 'remove-resume-lib', '', 'text resume-remove', `data-id="${escape(record.id)}"`)}
+      </div></article>`;
+  }).join('')}</div>${pagination}</section>`;
+}
+function refreshResumeLibrary() {
+  const area = $('#resume-library');
+  if (!area) return;
+  const focused = document.activeElement;
+  const focusedId = focused?.id;
+  const selection = focused?.selectionStart ?? null;
+  area.outerHTML = renderResumeLibrary(currentLibrarySource());
+  if (focusedId) {
+    const next = document.getElementById(focusedId);
+    if (next) {
+      next.focus();
+      if (selection !== null && next.setSelectionRange) next.setSelectionRange(selection, selection);
+    }
+  }
+}
+function clearAllResumes() {
+  if (busy || !resumeLibrary.length) return;
+  const count = resumeLibrary.length;
+  confirmJobAction('清空全部简历？', `将删除资料库中的 ${count} 份简历及其解析内容、资料完成度和求职意向选用关系，操作不可撤销。`, '清空全部', async () => {
+    await api('resume/clear', 'POST', {});
+    for (const record of resumeLibrary) await desktop.saveResumeLink(record.id, { bytes: null });
+    setSavedResume(null);
+    resumeLibrary = [];
+    state = await api('state');
+    resetProfileDrafts();
+    renderJobPage();
+    notify('已清空全部简历与解析内容。');
+  }, true);
+}
+function syncResumeLibrary() {
+  resumeLibrary = Array.isArray(state.resumes) ? state.resumes : [];
+  if (activeResumeId && !resumeLibrary.some((item) => item.id === activeResumeId)) activeResumeId = null;
+  refreshResumeLibrary();
+}
+function latestResume() {
+  return [...resumeLibrary].sort((left, right) => {
+    const leftTime = Date.parse(left.createdAt || left.updatedAt || 0) || 0;
+    const rightTime = Date.parse(right.createdAt || right.updatedAt || 0) || 0;
+    return rightTime - leftTime;
+  })[0] ?? null;
+}
+function ensureActiveResumeSelection() {
+  if (resumeSelectionInitialized) return;
+  resumeSelectionInitialized = true;
+  if (!resumeLibrary.length) return;
+  const linked = linkedResumeIds();
+  if (linked.some((id) => resumeLibrary.some((item) => item.id === id))) return;
+  if (profileHasEdits()) return;
+  if (state.profile?.matchBasis === 'manual' && profileReady(state.profile)) return;
+  const latest = latestResume();
+  if (!latest) return;
+  const manual = latest.source === 'manual' || latest.parsed?.source === 'manual';
+  activeResumeId = latest.id;
+  pendingResumeIds = [latest.id];
+  pendingProfile = { ...(latest.parsed ?? {}), id: state.profile.id, source: manual ? 'manual' : 'upload', status: latest.status };
+  editorDrafts[manual ? 'manual' : 'resume'] = pendingProfile;
+  editorMode = manual ? 'manual' : 'resume';
+  showResumeIntake = false;
+  dirtyProfileModes.clear();
+  void api('profile', 'POST', {
+    ...(latest.parsed ?? {}), id: state.profile.id, source: manual ? 'manual' : 'upload',
+    status: latest.status, resumeIds: [latest.id],
+  }).then(async (saved) => {
+    state = await api('state');
+    if (saved?.profile) state.profile = saved.profile;
+    pendingResumeIds = null;
+    await restoreSavedResume(latest.id);
+    renderJobPage();
+  }).catch(() => null);
+}
+function showSaveBeforeSwitchDialog(proceed, label = '切换') {
+  currentDialogJob = null;
+  showDialog('这份简历有未保存的修改', `<p>请先把当前修改保存到这份简历，再${escape(label)}。也可以放弃本次修改。</p>
+    <div class="actions spaced">${btn('返回编辑', 'keep-profile-draft', '', 'secondary')}
+      ${btn('放弃修改并' + label, 'discard-and-switch', '', 'text')}
+      ${btn('保存并' + label, 'save-and-switch', '', 'primary', 'autofocus')}</div>`);
+  $('[data-action="keep-profile-draft"]', dialog).onclick = () => {
+    dialog.close();
+    const panel = $('#profile-panel');
+    if (panel) panel.open = true;
+    jumpTo($('#match-editor-title'));
+  };
+  $('[data-action="discard-and-switch"]', dialog).onclick = () => {
+    dialog.close();
+    resetProfileDrafts();
+    proceed();
+  };
+  $('[data-action="save-and-switch"]', dialog).onclick = () => {
+    dialog.close();
+    afterProfileSaved = proceed;
+    $('#profile-form')?.requestSubmit();
+  };
+}
+async function switchToResume(id, force = false) {
+  const record = resumeLibrary.find((item) => item.id === id);
+  if (!record) return;
+  if (!force && id === activeResumeId && linkedResumeIds().includes(id)) { jumpTo($('#match-editor-title')); return; }
+  const manual = record.source === 'manual' || record.parsed?.source === 'manual';
+  const apply = async () => {
+    const saved = await api('profile', 'POST', {
+      ...(record.parsed ?? {}), id: state.profile.id, source: manual ? 'manual' : 'upload',
+      status: record.status, resumeIds: [id],
+    });
+    state = await api('state');
+    if (saved?.profile) state.profile = saved.profile;
+    pendingResumeIds = null;
+    activeResumeId = id;
+    pendingProfile = { ...state.profile };
+    editorDrafts[manual ? 'manual' : 'resume'] = pendingProfile;
+    editorMode = manual ? 'manual' : 'resume';
+    showResumeIntake = false;
+    dirtyProfileModes.clear();
+    await restoreSavedResume(id);
+    selectedResume = null;
+    resumeReplacement = false;
+    renderJobPage();
+    jumpTo($('#match-editor-title'));
+  };
+  if (profileHasEdits()) showSaveBeforeSwitchDialog(() => void apply(), manual ? '继续填写' : '切换简历');
+  else await apply();
+}
+function startBlankManualResume() {
+  activeResumeId = null;
+  pendingProfile = editorDrafts.manual = blankProfile();
+  jobTab = 'manual';
+  editorMode = 'manual';
+  showResumeIntake = false;
+  dirtyProfileModes.clear();
+  setupError = '';
+  const panel = $('#profile-panel');
+  if (panel) panel.open = true;
+  renderJobPage();
+  jumpTo($('#match-editor-title'));
+}
+function requestBlankManualResume() {
+  if (profileHasEdits()) showSaveBeforeSwitchDialog(startBlankManualResume, '新建在线简历');
+  else startBlankManualResume();
+}
+async function saveManualDraft() {
+  const form = $('#profile-form');
+  if (!form) return;
+  if (resumeReading || busy) return;
+  const profile = { ...readProfile(form), id: state.profile.id, source: 'manual', status: 'draft' };
+  const record = activeResumeRecord();
+  const id = record?.source === 'manual' ? record.id : 'manual-' + (globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2));
+  const name = profile.name || '未命名在线简历';
+  await api('resume/save', 'POST', { id, name, size: 0, sourceText: '', source: 'manual', status: 'draft', parsed: profile });
+  const ids = [...new Set([...linkedResumeIds(), id])].slice(0, 5);
+  if (!pendingResumeIds?.includes(id)) {
+    await api('profile', 'POST', { ...state.profile, resumeIds: ids });
+    state = await api('state');
+    pendingResumeIds = null;
+  }
+  resumeLibrary = Array.isArray(state.resumes) ? state.resumes : await api('resumes');
+  state = { ...state, resumes: resumeLibrary };
+  activeResumeId = id;
+  pendingProfile = editorDrafts.manual = profile;
+  dirtyProfileModes.delete('manual');
+  renderJobPage();
+  notify('草稿已保存，可在简历资料库继续填写。');
+}
+async function reorderResume(ids) {
+  resumeLibrary = await api('resume/reorder', 'POST', { ids });
+  state = { ...state, resumes: resumeLibrary };
+  refreshResumeLibrary();
+}
+async function pinResume(id) {
+  resumeLibrary = await api('resume/pin', 'POST', { id });
+  state = { ...state, resumes: resumeLibrary };
+  refreshResumeLibrary();
+  notify('置顶状态已更新。');
+}
+async function createScheduleFromResume(id) {
+  const apply = async () => {
+    if (id) await switchToResume(id, true);
+    pendingTaskProfileIds = id ? [id] : null;
+    pendingTaskProfileId = id ?? null;
+    taskPlanId = '';
+    taskDraft = null;
+    location.hash = 'tasks';
+    changePage();
+    jumpTo($('#schedule-editor'));
+    requestAnimationFrame(() => {
+      if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'SELECT') document.activeElement.blur();
+    });
+    notify('已新建定时任务，并带入当前求职意向。');
+  };
+  if (profileHasEdits()) showSaveBeforeSwitchDialog(() => void apply(), '创建定时任务');
+  else await apply();
+}
+function flashField(element) {
+  if (!element) return;
+  const field = element.closest('.field, .work-card, details') ?? element;
+  field.classList.remove('field-highlight');
+  void field.offsetWidth;
+  field.classList.add('field-highlight');
+  setTimeout(() => field.classList.remove('field-highlight'), 2400);
+}
+function focusFirstUnsavedField() {
+  if (page !== 'jobs') { focusProfileOnJobs = true; location.hash = 'jobs'; return; }
+  const panel = $('#profile-panel');
+  if (panel && !panel.open) panel.open = true;
+  if (!$('#profile-form')) {
+    const mode = activeResumeId ? 'resume' : dirtyProfileModes.has('manual') ? 'manual' : savedEditorMode();
+    chooseMatchMode(mode, false);
+    rerenderModePage();
+  }
+  const form = $('#profile-form');
+  if (!form) return;
+  const missing = profileMissing(readProfile(form))[0]?.[1];
+  const target = (missing && form.elements.namedItem(missing)) || $('.profile-save-status') || $('#match-editor-title');
+  for (let section = target?.closest('details'); section; section = section.parentElement.closest('details')) section.open = true;
+  jumpTo(target);
+  flashField(target);
+}
+function resumeFingerprint(name, bytes) {
+  const prefix = new TextEncoder().encode(String(name ?? '').toLowerCase().trim());
+  const data = new Uint8Array(prefix.length + bytes.byteLength);
+  data.set(prefix);
+  data.set(new Uint8Array(bytes), prefix.length);
+  let first = 0x811c9dc5, second = 0x01000193;
+  for (const byte of data) {
+    first = Math.imul(first ^ byte, 0x01000193);
+    second = Math.imul(second ^ byte, 0x01000193) ^ (second >>> 13);
+  }
+  return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0');
+}
+async function parseResumeToLibrary(file, replaceId = '', prepared = null) {
+  const bytes = prepared?.bytes ?? await file.arrayBuffer();
+  const fingerprint = prepared?.fingerprint ?? resumeFingerprint(file.name, bytes);
+  const result = await api('resume?' + new URLSearchParams({ filename: file.name }), 'POST', bytes);
+  const draft = {
+    id: state.profile.id, name: state.profile.name, personName: result.personName ?? '', currentRole: result.currentRole ?? '',
+    gender: result.gender ?? '', personalAge: result.personalAge ?? '', phone: result.phone ?? '', email: result.email ?? '',
+    socialAccounts: result.socialAccounts ?? [], birthDate: result.birthDate ?? '', residence: result.residence ?? '',
+    education: result.education ?? '', educationDetails: result.educationDetails ?? '', years: result.years ?? null,
+    yearsSource: result.yearsSource ?? '', skills: result.skills ?? [], skillLines: result.skillLines ?? [],
+    workHistory: result.workHistory ?? [], careerSummary: result.careerSummary ?? '', projectExperience: result.projectExperience ?? '',
+    capabilities: result.capabilities ?? [], resumeAchievements: result.resumeAchievements ?? [], resumeIntent: result.resumeIntent ?? [],
+    resumeSections: result.resumeSections ?? [], resumeSource: result.text ?? '', titles: result.titles ?? [], cities: result.cities ?? [],
+    districts: result.districts ?? [], regions: result.regions ?? [], minSalary: result.minSalary ?? 0, maxSalary: result.maxSalary ?? 0,
+    currency: result.currency ?? 'CNY', period: result.period ?? 'month', matchBasis: 'resume',
+  };
+  const id = replaceId || 'resume-' + (globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2));
+  await desktop.saveResumeLink(id, { name: file.name, bytes });
+  await api('resume/save', 'POST', { id, name: file.name, size: bytes.byteLength, sourceText: result.text ?? '', fingerprint, parsed: draft });
+  return id;
+}
+function showResumeInEditor(record) {
+  if (!record) return;
+  const manual = record.source === 'manual' || record.parsed?.source === 'manual';
+  activeResumeId = record.id;
+  pendingProfile = { ...(record.parsed ?? {}), id: state.profile.id, source: manual ? 'manual' : 'upload', status: record.status };
+  editorDrafts[manual ? 'manual' : 'resume'] = pendingProfile;
+  editorMode = manual ? 'manual' : 'resume';
+  showResumeIntake = false;
+  dirtyProfileModes.clear();
+}
+function validateResumeFile(file) {
+  const extension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+  if (!/^(\.[\w]+)$/i.test(extension)) return '文件缺少格式后缀。';
+  if (!resumeFormats.split(',').includes(extension)) return '暂不支持此格式。';
+  if (/\.(?:doc|xls|ppt)$/i.test(file.name)) return '请用 Office 另存为 DOCX、XLSX 或 PPTX。';
+  if (file.size > 8 * 1024 * 1024) return '超过 8 MB。';
+  if (!file.size) return '这个文件是空的。';
+  return '';
+}
+
+function openUploadBatchDialog(files) {
+  if (uploadBatch) return;
+  const capacity = Math.max(0, 5 - resumeLibrary.filter((item) => item.source !== 'manual' || item.status !== 'draft').length);
+  uploadBatch = [...files].slice(0, 5).map((file) => {
+    const error = validateResumeFile(file);
+    return { file, status: error ? 'invalid' : 'ready', message: error || '校验通过，可以解析入库。' };
+  });
+  if (files.length > 5) notify('一次最多选择 5 份，多余简历已忽略。', true);
+  if (!capacity) for (const entry of uploadBatch) {
+    if (entry.status === 'ready') entry.previewOnly = true;
+  }
+  renderUploadBatchDialog();
+}
+
+function renderUploadBatchDialog(message = '') {
+  if (!uploadBatch) return;
+  currentDialogJob = null;
+  const stateMeta = {
+    ready: { label: '待解析', tag: 'neutral', icon: 'upload' },
+    parsed: { label: '解析成功 · 已入库', tag: 'success', icon: 'check' },
+    invalid: { label: '不符合规则', tag: 'danger', icon: 'info' },
+    failed: { label: '解析失败', tag: 'danger', icon: 'info' },
+    duplicate: { label: '重复简历', tag: 'warning', icon: 'info' },
+  };
+  const rows = uploadBatch.map((entry, index) => {
+    const meta = stateMeta[entry.status] ?? stateMeta.ready;
+    const failed = entry.status === 'failed' || entry.status === 'invalid';
+    const removable = failed || entry.status === 'duplicate';
+    const action = entry.status === 'parsed'
+      ? `<span class="upload-batch-done">${icon('check')} 已入库</span>`
+      : removable
+        ? btn('移除', 'remove-upload-batch', '', 'text danger', `data-index="${index}"`)
+        : btn('解析入库', 'parse-upload-batch', '', 'secondary', `data-index="${index}"`);
+    const hint = entry.status === 'parsed' ? '已解析并加入简历资料库，可在列表中查看。' : entry.message;
+    return `<li class="upload-batch-item is-${entry.status}" data-index="${index}">
+      <div class="upload-batch-icon">${icon(meta.icon)}</div>
+      <div class="upload-batch-body">
+        <div class="upload-batch-title"><strong>${escape(entry.file.name)}</strong><span class="tag ${meta.tag}">${meta.label}</span></div>
+        <p class="upload-batch-message ${failed ? 'is-error' : ''}">${escape(hint)}</p>
+      </div>
+      <div class="upload-batch-action">${action}</div>
+    </li>`;
+  }).join('');
+  const ready = uploadBatch.filter((entry) => entry.status === 'ready').length;
+  const done = uploadBatch.filter((entry) => entry.status === 'parsed').length;
+  const duplicateCount = uploadBatch.filter((entry) => entry.status === 'duplicate').length;
+  const failedCount = uploadBatch.filter((entry) => entry.status === 'failed' || entry.status === 'invalid').length;
+  showDialog('上传简历', `<div class="upload-batch">
+    <p class="upload-batch-lead">请逐份解析简历，解析成功后自动入库；解析失败的文件可移除后重新上传。</p>
+    <div class="upload-batch-summary">
+      <span><b>${uploadBatch.length}</b> 份文件</span>
+      <span class="is-ready"><b>${ready}</b> 待解析</span>
+      <span class="is-done"><b>${done}</b> 已入库</span>
+      ${duplicateCount ? `<span class="is-ready"><b>${duplicateCount}</b> 重复</span>` : ''}
+      ${failedCount ? `<span class="is-failed"><b>${failedCount}</b> 需处理</span>` : ''}
+    </div>
+    ${message ? `<p class="notice">${escape(message)}</p>` : ''}
+    <ul class="upload-batch-list">${rows}</ul>
+    <div class="upload-batch-footer">
+      <p>移除只影响本次上传，不会删除资料库中已有简历。</p>
+      <div class="actions">${btn('确定', 'confirm-upload-batch', '', 'primary', 'autofocus')}</div>
+    </div>
+  </div>`, 'batch');
+  document.querySelectorAll('[data-action="remove-upload-batch"]', dialog).forEach((button) => {
+    button.onclick = () => {
+      uploadBatch.splice(Number(button.dataset.index), 1);
+      if (!uploadBatch.length) { uploadBatch = null; dialog.close(); return; }
+      renderUploadBatchDialog();
+    };
+  });
+  document.querySelectorAll('[data-action="parse-upload-batch"]', dialog).forEach((button) => {
+    button.onclick = () => void withButton(button, async () => {
+      const entry = uploadBatch[Number(button.dataset.index)];
+      if (!entry || entry.status !== 'ready') return;
+      try {
+        await parseUploadBatchEntry(entry);
+        renderUploadBatchDialog(entry.file.name + ' 解析成功' + (entry.previewOnly ? '，已解析预览，正式简历已满未入库。' : '，已解析入库。'));
+      } catch (error) {
+        entry.status = 'failed';
+        entry.message = '解析失败：' + (error?.message || '未知错误，请重新上传或改用粘贴文字。');
+        renderUploadBatchDialog(entry.file.name + ' 解析失败，可移除后重新上传。');
+      }
+    });
+  });
+  $('[data-action="confirm-upload-batch"]', dialog).onclick = async () => {
+    const activeId = uploadBatch?.slice().reverse().find((entry) => entry.status === 'parsed' && entry.id)?.id;
+    uploadBatch = null;
+    dialog.close();
+    state = await api('state');
+    resumeLibrary = await api('resumes');
+    state = { ...state, resumes: resumeLibrary };
+    const active = resumeLibrary.find((item) => item.id === activeId) ?? resumeLibrary[0] ?? null;
+    activeResumeId = active?.id ?? null;
+    pendingResumeIds = active ? [active.id] : null;
+    if (active) {
+      showResumeInEditor(active);
+      await restoreSavedResume(active.id);
+      selectedResume = null;
+      resumeReplacement = false;
+    } else pendingProfile = null;
+    resumeSelectionInitialized = true;
+    repaintResumeFile();
+    syncResumeLibrary();
+    renderJobPage();
+    updateProfileProgress(null);
+  };
+}
+
+async function parseUploadBatchEntry(entry) {
+  const bytes = await entry.file.arrayBuffer();
+  const fingerprint = resumeFingerprint(entry.file.name, bytes);
+  const duplicate = resumeLibrary.find((item) => item.fingerprint === fingerprint);
+  if (duplicate) {
+    entry.status = 'duplicate';
+    entry.message = `与资料库中的《${duplicate.name}》内容相同，已跳过，不会重复入库。`;
+    return;
+  }
+  if (entry.previewOnly) {
+    resumeReading = false;
+    await parseAndFill($('#resume-form'), { resumeFile: entry.file });
+    if (resumeFeedback?.error) throw new Error(resumeFeedback.text.replace(/^.*? · /, ''));
+    entry.status = 'parsed';
+    entry.message = '已解析预览；正式简历已满 5 份，未加入资料库。';
+    resumeReading = false;
+    return;
+  }
+  const id = await parseResumeToLibrary(entry.file, '', { bytes, fingerprint });
+  entry.id = id;
+  entry.status = 'parsed';
+  entry.message = '已解析并加入资料库。';
+  pendingResumeIds = [id];
+  resumeLibrary = await api('resumes');
+  state = { ...state, resumes: resumeLibrary };
+  showResumeInEditor(resumeLibrary.find((item) => item.id === id));
+  if (selectedResume?.url) URL.revokeObjectURL(selectedResume.url);
+  selectedResume = { name: entry.file.name, size: entry.file.size, bytes };
+  resumeReplacement = true;
+  resumeFeedback = null;
+  repaintResumeFile();
+  updateProfileProgress(null);
+}
+
+async function importResumeFiles(form, files) {
+  if (resumeReading || busy) return;
+  const incoming = [...(files ?? [])];
+  if (!incoming.length) return;
+  if (!editorMode || editorMode === 'manual') chooseMatchMode('resume', false);
+  form.elements.resumeFile.value = '';
+  openUploadBatchDialog(incoming);
+}
+function editResumeRecord(id) {
+  const record = resumeLibrary.find((item) => item.id === id);
+  if (!record) return;
+  const proceed = () => {
+    activeResumeId = id;
+    pendingProfile = { ...(record.parsed ?? {}), id: state.profile.id };
+    editorDrafts.resume = pendingProfile;
+    editorMode = 'resume';
+    showResumeIntake = false;
+    dirtyProfileModes.add('resume');
+    const panel = $('#profile-panel');
+    if (panel) panel.open = true;
+    renderMatchEditor();
+    jumpTo($('#match-editor-title'));
+  };
+  if (profileHasEdits()) confirmDiscardProfile(proceed, '放弃修改并编辑这份简历');
+  else proceed();
+}
+function previewResumeTextFrom(record) {
+  currentDialogJob = null;
+  const parsed = record?.parsed ?? {};
+  const text = record?.sourceText || parsed.resumeSource || [
+    ['姓名', parsed.personName], ['最近岗位', parsed.currentRole], ['教育经历', parsed.education || parsed.educationDetails],
+    ['工作年限', parsed.years], ['目标岗位', (parsed.titles ?? []).join('、')], ['目标城市', (parsed.cities ?? []).join('、')],
+    ['职业技能', (parsed.skills ?? parsed.skillLines ?? []).join('、')], ['职业概况', parsed.careerSummary],
+    ['项目经验', parsed.projectExperience],
+  ].filter(([, value]) => value).map(([label, value]) => label + '：' + value).join('\n');
+  showDialog(record?.name || '简历文字', '<pre class="resume-text-preview">' + escape(text || '这份简历还没有填写内容。') + '</pre>', 'document');
+}
+async function previewResumeRecord(id) {
+  const record = resumeLibrary.find((item) => item.id === id);
+  if (!record) return;
+  const link = await desktop.resumeLinkInfo(id).catch(() => null);
+  if (!link?.available) return previewResumeTextFrom(record);
+  if (!pdfResume.test(record.name) && !imageResume.test(record.name)) return desktop.openResumeLink(id);
+  if (/\.pdf$/i.test(record.name)) {
+    const bytes = await desktop.readResumeLink(id);
+    return openPdfPreview(new File([bytes], record.name, { type: 'application/pdf' }));
+  }
+  if (/\.(?:png|jpe?g|webp|bmp)$/i.test(record.name)) {
+    const bytes = await desktop.readResumeLink(id);
+    const extension = record.name.split('.').at(-1).toLowerCase();
+    record.url = URL.createObjectURL(new Blob([bytes], { type: 'image/' + (extension === 'jpg' ? 'jpeg' : extension) }));
+    return showDialog(record.name, '<img class="resume-preview-image" alt="简历原图" src="' + record.url + '">', 'document');
+  }
+  return previewResumeTextFrom(record);
+}
+function reuploadResumeRecord(id) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = resumeFormats;
+  input.hidden = true;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (!file || resumeReading) return;
+    resumeReading = true;
+    resumeFeedback = { text: '正在重新解析 ' + file.name + '…' };
+    refreshResumeLibrary();
+    try {
+      const record = await parseResumeToLibrary(file, id);
+      const saved = await api('resumes');
+      resumeLibrary = saved;
+      state = await api('state');
+      syncResumeLibrary();
+      if (activeResumeId === record) {
+        pendingProfile = { ...(resumeLibrary.find((item) => item.id === id)?.parsed ?? {}), id: state.profile.id };
+        renderMatchEditor();
+      }
+      notify('简历已重新上传并解析。');
+    } catch (error) { notify(error.message, true); }
+    finally { resumeReading = false; resumeFeedback = null; refreshResumeLibrary(); }
+  };
+  document.body.append(input);
+  input.click();
+}
+function removeResumeRecord(id) {
+  const record = resumeLibrary.find((item) => item.id === id);
+  if (!record) return;
+  currentDialogJob = null;
+  showDialog('移除简历？', '<p>将移除「' + escape(record.name) + '」及其解析结果，并从所有求职意向中取消选用。</p>' +
+    '<div class="actions spaced">' + btn('取消', 'cancel-resume-lib-removal', '', 'secondary', 'autofocus') +
+    btn('确认移除', 'confirm-resume-lib-removal', '', 'danger', `data-id="${escape(id)}"`) + '</div>');
+  $('[data-action="cancel-resume-lib-removal"]', dialog).onclick = () => dialog.close();
+  const confirm = $('[data-action="confirm-resume-lib-removal"]', dialog);
+  confirm.onclick = () => void withButton(confirm, async () => {
+    await api('resume/remove', 'POST', { id });
+    await desktop.saveResumeLink(id, null).catch(() => null);
+    setSavedResume(null);
+    state = await api('state');
+    if (activeResumeId === id) showResumeIntake = true;
+    resetProfileDrafts();
+    editorMode = null;
+    if (jobTab !== 'manual') jobTab = 'upload';
+    syncResumeLibrary();
+    dialog.close();
+    renderJobPage();
+    notify('简历及解析内容已移除。');
+  });
+}
+async function toggleResumeLink(id) {
+  const ids = new Set(linkedResumeIds());
+  if (ids.has(id)) ids.delete(id); else ids.add(id);
+  const linked = [...ids].slice(0, 5);
+  await api('profile', 'POST', { ...state.profile, resumeIds: linked });
+  state = await api('state');
+  pendingResumeIds = null;
+  syncResumeLibrary();
+  updateProfileProgress(null);
+  notify(ids.has(id) ? '已加入当前求职意向。' : '已从当前求职意向移除。');
+  renderMatchEditor();
+}
 const savedEditorMode = () => hasResume(state.profile) && state.profile.matchBasis !== 'manual' ? 'resume' : 'manual';
 const profileHasEdits = () => dirtyProfileModes.size > 0 || Boolean(resumePaste.trim()) || resumeReading;
 
@@ -941,23 +1813,49 @@ function updateProfileProgress(form = $('#profile-form')) {
   const panel = $('#profile-progress');
   if (!panel) return;
   const profile = form ? readProfile(form) : pendingProfile ?? state.profile;
-  const missing = profileMissing(profile);
-  const complete = 6 - missing.length;
-  const percent = Math.round(complete * 100 / 6);
   const dirty = profileHasEdits();
+  const hasAnyResume = jobTab === 'manual' ? Boolean(dirty && hasResume(profile)) : resumeLibrary.length > 0;
+  panel.hidden = !hasAnyResume;
+  if (!hasAnyResume) return;
+  const editingMissing = profileMissing(profile);
+  const linked = resumeLibrary.filter((item) => linkedResumeIds().includes(item.id));
+  const average = resumeLibrary.length ?
+    Math.round(resumeLibrary.reduce((sum, item) => sum + resumeCompletion(item).percent, 0) / resumeLibrary.length) : 0;
+  const manual = editorMode === 'manual' || profile.source === 'manual' || activeResumeRecord()?.source === 'manual';
+  let missing, complete, percent;
+  if (resumeLibrary.length && !dirty) {
+    missing = editingMissing; complete = 6 - missing.length; percent = average;
+  } else {
+    missing = editingMissing; complete = 6 - missing.length; percent = Math.round(complete * 100 / 6);
+  }
   $('#profile-unsaved').hidden = !dirty;
   const saveStatus = $('.profile-save-status');
   if (saveStatus) saveStatus.hidden = !dirty;
+  const progressLabel = jobTab === 'manual' ? '在线简历完成度' : '求职简历完成度';
+  const label = $('#profile-progress-label', panel);
+  if (label) label.textContent = progressLabel;
+  panel.setAttribute('aria-label', progressLabel);
   $('progress', panel).value = percent;
   $('.profile-percent', panel).textContent = percent + '%';
   $('.profile-progress-count', panel).textContent = complete + '/6 项';
-  $('[data-action="complete-profile"]', panel).hidden = !missing.length;
+  const library = $('.profile-library-summary', panel);
+  if (library) library.textContent = `简历资料库共 ${resumeLibrary.length} 份 · 平均完成 ${average}% · 当前求职意向选用 ${linked.length} 份`;
   const summary = $('.profile-missing', panel);
-  const message = missing.length ? '待补充：' + missing.map(([label]) => label).join('、') : '匹配所需的资料已填写。';
+  const message = missing.length ? `还差 ${missing.length} 项：${missing.map(([label]) => label).join('、')}。${manual ? '可先保存草稿，下次继续填写。' : '补齐后匹配更准。'}` :
+    manual ? '填写完整，保存后即可作为简历资料参与岗位匹配。' :
+      resumeLibrary.length > 1 ? `按 ${resumeLibrary.length} 份简历平均计算，匹配所需的资料已填写。` : '匹配所需的资料已填写。';
   if (summary.textContent !== message) summary.textContent = message;
+  const hint = $('.profile-progress-hint', panel);
+  if (hint) {
+    hint.hidden = false;
+    hint.textContent = manual ? '填写这些资料后，简历能更准确地参与岗位匹配。' : '补齐这些资料后，匹配分更准，AI 也能说明为什么适合你。';
+  }
+  $('[data-action="complete-profile"]', panel).hidden = !missing.length;
 }
 
 function resetProfileDrafts() {
+  activeResumeId = null;
+  pendingResumeIds = null;
   pendingProfile = resumePreview = null;
   editorDrafts.resume = editorDrafts.manual = null;
   dirtyProfileModes.clear();
@@ -966,6 +1864,7 @@ function resetProfileDrafts() {
   releaseResumeFile();
   resumeFeedback = null;
   resumePaste = setupError = '';
+  updateProfileProgress(null);
 }
 
 function confirmDiscardProfile(proceed, label = '放弃修改并离开') {
@@ -1001,15 +1900,47 @@ function jumpTo(element) {
 function chooseMatchMode(mode, showUpload = true) {
   if (busy) return;
   const form = $('#profile-form');
-  if (form && editorMode && dirtyProfileModes.has(editorMode)) editorDrafts[editorMode]=readProfile(form);
-  const previous=editorMode;
-  const candidate=editorDrafts[mode];
-  pendingProfile=candidate ?? (previous===mode || pendingProfile?.id==='' ? pendingProfile : null);
+  if (form && editorMode) editorDrafts[editorMode]=readProfile(form);
+  if (mode === 'manual') {
+    jobTab = 'manual';
+    const savedManual = state.profile?.matchBasis === 'manual' ? state.profile : null;
+    pendingProfile = editorDrafts.manual ?? (savedManual ? { ...savedManual } : blankProfile());
+    activeResumeId = null;
+  } else {
+    jobTab = 'upload';
+    if (isManualResumeRecord(activeResumeRecord())) activeResumeId = null;
+    pendingProfile = editorDrafts.resume ?? (mode === 'resume' && pendingProfile?.id === '' ? pendingProfile : state.profile);
+  }
   editorMode = mode;
-  showResumeIntake = showUpload;
+  showResumeIntake = showUpload && mode === 'resume';
   if ($('#profile-panel')) $('#profile-panel').open = true;
   setupError = '';
   renderMatchEditor();
+}
+function rerenderModePage() {
+  skipRenderDraftCapture = true;
+  try { renderJobPage(); } finally { skipRenderDraftCapture = false; }
+}
+function setJobTab(tab) {
+  if (busy) return;
+  const form = $('#profile-form');
+  if (form && editorMode) editorDrafts[editorMode] = readProfile(form);
+  jobTab = tab;
+  if (tab === 'upload') {
+    editorMode = 'resume';
+    showResumeIntake = true;
+    if (isManualResumeRecord(activeResumeRecord())) activeResumeId = null;
+    pendingProfile = editorDrafts.resume ?? (activeResumeId ? { ...(activeResumeRecord()?.parsed ?? {}), id: state.profile.id } : state.profile);
+  } else if (tab === 'manual') {
+    editorMode = 'manual';
+    showResumeIntake = false;
+    const manuals = resumeLibrary.filter(isManualResumeRecord);
+    if (!manuals.some((item) => item.id === activeResumeId)) activeResumeId = manuals[0]?.id ?? null;
+    pendingProfile = editorDrafts.manual ?? (activeResumeId ? { ...(activeResumeRecord()?.parsed ?? {}), id: state.profile.id } :
+      state.profile?.matchBasis === 'manual' ? { ...state.profile } : blankProfile());
+  }
+  setupError = '';
+  rerenderModePage();
 }
 
 function focusMissingProfileField() {
@@ -1022,6 +1953,7 @@ function focusMissingProfileField() {
     const mode = dirtyProfileModes.has('manual') ? 'manual' :
       resumePreview || dirtyProfileModes.has('resume') ? 'resume' : savedEditorMode();
     chooseMatchMode(mode, false);
+    rerenderModePage();
   }
   const form = $('#profile-form');
   if (!form) return;
@@ -1091,11 +2023,12 @@ function intentReview(profile) {
 function renderMatchEditor() {
   const container = $('#match-editor');
   if (!container) return;
-  const profile = pendingProfile ?? state.profile;
-  const displayedMode=editorMode || (profileReady(state.profile) ? savedEditorMode() : 'resume');
-  for(const mode of ['resume','manual']) $(`[data-action="${mode}-profile"]`,main)?.setAttribute('aria-pressed',String(displayedMode===mode));
-  $('#resume-intake').hidden=displayedMode !== 'resume' ||
-    (editorMode === 'resume' && !showResumeIntake && hasResume(profile));
+  const profile = editorMode === 'manual' ? (pendingProfile ?? editorDrafts.manual ?? blankProfile()) : (pendingProfile ?? state.profile);
+  for (const [action, tab] of [['resume-profile', 'upload'], ['manual-profile', 'manual'], ['skip-setup', 'jobs']]) {
+    $(`[data-action="${action}"]`, main)?.setAttribute('aria-pressed', String(jobTab === tab));
+  }
+  const intake = $('#resume-intake');
+  if (intake) intake.hidden = jobTab !== 'upload';
   repaintResumeFile();
   if (!editorMode || editorMode==='resume' && !resumePreview && !hasResume(profile)) {
     container.innerHTML = '';
@@ -1103,16 +2036,25 @@ function renderMatchEditor() {
     return;
   }
   const fromResume = editorMode === 'resume';
+  const manualProfileCard = fromResume ? '' : `<details class="panel pad module-section" open><summary><h2>基本信息</h2></summary>
+    <div class="form-grid">
+      ${field('姓名', input('personName', profile.personName, 'maxlength="80" placeholder="选填"'))}
+      ${field('最近岗位', input('currentRole', profile.currentRole, 'maxlength="150" placeholder="例如 数据分析师"'))}
+      ${field('教育经历与专业', textArea('educationDetails', profile.educationDetails, 'rows="2" maxlength="12000" data-autogrow placeholder="例如 本科 · 计算机科学"'), '', true)}
+      ${field('居住地', input('residence', profile.residence, 'maxlength="200" placeholder="选填"'))}
+      ${field('手机或电话', input('phone', profile.phone, 'type="tel" maxlength="40" placeholder="选填"'))}
+      ${field('邮箱', input('email', profile.email, 'inputmode="email" maxlength="200" placeholder="选填"'))}
+    </div></details>`;
 
   const work = profile.workHistory ?? [];
   const enabled = state.sources.filter((item) => item.enabled).length;
   const intentLine = label => (profile.resumeIntent ?? []).find(line => line.startsWith(label + '：'))?.slice(label.length + 1).trim() ?? '';
   // 工作经历与职业概况两种模式都可编辑：手动用户同样需要完整的匹配信息。
-  const workSection = `<section class="panel pad"><div class="section-top"><h2 id="resume-work-title" tabindex="-1">工作经历</h2>
-    <div class="actions">${work.length > 1 ? btn('展开全部', 'expand-work', '', 'text') + btn('折叠全部', 'collapse-work', '', 'text') : ''}${btn('添加一段经历', 'add-work', 'plus', 'text')}</div></div>
+  const workSection = `<details class="panel pad module-section" open><summary><h2 id="resume-work-title" tabindex="-1">工作经历</h2></summary>
+    <div class="section-top"><div class="actions">${work.length > 1 ? btn('展开全部', 'expand-work', '', 'text') + btn('折叠全部', 'collapse-work', '', 'text') : ''}${btn('添加一段经历', 'add-work', 'plus', 'text')}</div></div>
     ${work.length ? '<ol class="work-list">' + work.map(workCard).join('') + '</ol>' :
       `<p class="muted">${fromResume ? '这里会显示简历中的工作经历和职责，也可以手动添加。' : '手动添加工作经历后，匹配会结合你的经验年限与职责技能。'}</p>`}
-  </section>`;
+  </details>`;
   const careerSection = `<details class="panel pad source-resume" ${profile.careerSummary || profile.projectExperience || profile.capabilities?.length || profile.resumeAchievements?.length ? 'open' : ''}>
     <summary>职业概况与项目经验</summary><div class="form-grid">
       ${field('职业概况', textArea('careerSummary', profile.careerSummary, 'rows="2" maxlength="12000" data-autogrow'), fromResume ? '' : '概括你的背景与优势，供 AI 评估参考。', true)}
@@ -1120,15 +2062,21 @@ function renderMatchEditor() {
       ${field('职业成果（每行一条）', textArea('resumeAchievements', (profile.resumeAchievements ?? []).join('\n'), 'rows="3" maxlength="24000"'), '', true)}
       ${field('项目或实践经验', textArea('projectExperience', profile.projectExperience, 'rows="2" maxlength="24000" data-autogrow'), '', true)}
     </div></details>`;
+  const manualRecord = activeResumeRecord();
+  const isManualResume = !fromResume && (editorMode === 'manual' || manualRecord?.source === 'manual' || profile.source === 'manual');
   container.innerHTML = `<section class="match-editor" aria-labelledby="match-editor-title">
-    <div class="section-top"><h2 id="match-editor-title" tabindex="-1">${fromResume ? '核对简历与求职条件' : '填写求职意向'}</h2>${profileSelector(profile)}</div>
-    <p class="review-next">${desktop ? '确认目标岗位、地点和薪资后保存。下方看板会使用这些条件匹配已取得的岗位。' : fromResume ? '先核对识别出的资料，再确认目标岗位和期望薪资，最后点「保存并查找岗位」。'
-      : '填写你想找的岗位、地点和薪资，完成后点「保存并查找岗位」。'}</p>
+    <div class="section-top"><h2 id="match-editor-title" tabindex="-1">${fromResume ? '核对简历与求职条件' : isManualResume ? '在线填写简历' : '填写求职意向'}</h2>${profileSelector(profile)}</div>
+    <p class="review-next">${manualRecord?.source === 'manual' ? '正在继续填写「' + escape(manualRecord.name) + '」。可随时保存草稿，下次从简历资料库继续。' :
+      isManualResume ? '这是一份空白在线简历，不会带入已解析的内容。填到一半可保存草稿，完成后再保存用于岗位匹配。' :
+      activeResumeId ? '正在编辑：' + escape(resumeLibrary.find((item) => item.id === activeResumeId)?.name || '当前简历') + '。保存后只更新这份简历的解析资料。' :
+      desktop ? '确认目标岗位、地点和薪资后保存。下方看板会使用这些条件匹配已取得的岗位。' : fromResume ? '先核对识别出的资料，再确认目标岗位和期望薪资，最后点「保存并查找岗位」。'
+        : '填写你想找的岗位、地点和薪资，完成后点「保存并查找岗位」。'}</p>
     ${fromResume && resumePreview ? '<p class="notice setup-notice">' + escape(resumePreview.message) + '</p>' : ''}
     ${fromResume ? '<div class="actions setup-review-nav">' + btn('查看工作经历', 'jump-work', '', 'text') + btn('去核对求职条件', 'jump-conditions', 'chevron', 'text') +
       (profile.resumeSource ? btn('重新解析原文', 'reparse-resume', '', 'text') : '') + '</div>' : ''}
     ${setupError ? '<p id="setup-error" class="notice warning setup-notice" tabindex="-1" role="alert">' + escape(setupError) + '</p>' : ''}
     <form data-form="profile" id="profile-form">
+      ${manualProfileCard}
       <div class="setup-review ${fromResume ? '' : 'intent-only'}">
         ${fromResume ? `<div class="stack">
           <details class="panel pad setup-profile-card" open><summary>
@@ -1142,7 +2090,7 @@ function renderMatchEditor() {
               <div class="span2"><h3>职业技能</h3><div id="resume-skills">${skillList(profile.skillLines?.length ? profile.skillLines : profile.skills)}</div>
                 <details class="setup-disclosure"><summary>编辑技能</summary>
                 ${field('简历技能原文（每行一项）', textArea('skillLines', (profile.skillLines ?? []).join('\n'), 'rows="3" maxlength="24000"'))}
-                ${field('用于匹配的技能词', textArea('skills', profile.skills.join('\n'), 'rows="3" maxlength="12000" placeholder="例如 SQL、项目管理、Power BI"'), reviewHint('skills', profile.skills.length, '可用换行或逗号分开。'))}</details></div>
+                ${field('用于匹配的技能词', textArea('skills', (profile.skills ?? []).join('\n'), 'rows="3" maxlength="12000" placeholder="例如 SQL、项目管理、Power BI"'), reviewHint('skills', (profile.skills ?? []).length, '可用换行或逗号分开。'))}</details></div>
               <details class="span2 setup-disclosure resume-private"><summary>个人资料与联系方式</summary>
                 <p class="form-note">性别、联系方式和账号供本人核对。</p><div class="form-grid">
                   ${field('姓名', input('personName', profile.personName, 'maxlength="80"'), reviewHint('personName', profile.personName))}
@@ -1167,13 +2115,13 @@ function renderMatchEditor() {
           ${fromResume ? '<div id="intent-review" aria-live="polite">' + intentReview(profile) + '</div>' : ''}
           ${fromResume && profile.resumeIntent?.length ? '<details class="setup-disclosure source-resume"><summary>简历上的求职意向</summary><pre class="resume-text-preview">' + escape(profile.resumeIntent.join('\n')) + '</pre></details>' : ''}
           <div class="form-grid">
-            ${field('求职方向名称', input('name', profile.name, 'maxlength="50"'), '保存后可在定时任务中选用，例如「上海数据分析」。', true)}
-            ${field('目标岗位', input('titles', profile.titles.join('，'), 'placeholder="例如 数据分析师、Data Analyst"'), fromResume ? reviewHint('titles', profile.titles.length, '多个岗位可用逗号分开。') : '可填多个岗位，用逗号分开。', true)}
-            ${field('目标城市（可多个）', input('cities', profile.cities.join('，'), 'placeholder="例如 西安、上海"'),
-              (fromResume ? reviewHint('cities', profile.cities.length) + ' ' : '') + '可用逗号分隔。')}
+            ${field('求职意向名称', input('name', profile.name, 'maxlength="50"'), '保存后可在定时任务中选用，例如「上海数据分析」。', true)}
+            ${field('目标岗位', input('titles', (profile.titles ?? []).join('，'), 'placeholder="例如 数据分析师、Data Analyst"'), fromResume ? reviewHint('titles', (profile.titles ?? []).length, '多个岗位可用逗号分开。') : '可填多个岗位，用逗号分开。', true)}
+            ${field('目标城市（可多个）', input('cities', (profile.cities ?? []).join('，'), 'placeholder="例如 西安、上海"'),
+              (fromResume ? reviewHint('cities', (profile.cities ?? []).length) + ' ' : '') + '可用逗号分隔。')}
             ${field('从列表添加城市', dropdown('cityChoice', { '': '选择城市', ...Object.fromEntries(cityChoices.map((city) => [city, city])) }, '', 'id="city-choice"'))}
             <section class="span2 location-districts"><h3>目标区县（可选）</h3><div id="district-options">${renderDistricts(cityTerms(profile.cities), profile.districts ?? [])}</div></section>
-            ${field('目标地区（选填）', input('regions', profile.regions.join('，'), 'placeholder="例如 陕西、长三角"'), '填写目标城市时按城市与区县筛选。', true)}
+            ${field('目标地区（选填）', input('regions', (profile.regions ?? []).join('，'), 'placeholder="例如 陕西、长三角"'), '填写目标城市时按城市与区县筛选。', true)}
             ${field('工作年限（年）', input('years', profile.years ?? '', 'type="number" min="0" max="80" step="0.1" placeholder="例如 6.5"'), fromResume ? yearsHint(profile) : '你的累计工作年限，用于匹配岗位的经验要求。')}
             ${field('最高学历', dropdown('education', degreeOptions, profile.education), fromResume ? reviewHint('education', profile.education) : '用于对照岗位的学历要求。')}
             ${field('币种', dropdown('currency', currencies, profile.currency))}
@@ -1187,7 +2135,7 @@ function renderMatchEditor() {
           ${fromResume ? '' : `<div class="span2"><h3>职业技能</h3><div id="resume-skills">${skillList(profile.skillLines?.length ? profile.skillLines : profile.skills)}</div>
             <details class="setup-disclosure"><summary>编辑技能</summary>
             ${field('技能原文（每行一项）', textArea('skillLines', (profile.skillLines ?? []).join('\n'), 'rows="3" maxlength="24000"'))}
-            ${field('用于匹配的技能词', textArea('skills', profile.skills.join('\n'), 'rows="3" maxlength="12000" placeholder="例如 SQL、项目管理、Power BI"'), '可用换行或逗号分开，用于与岗位描述比对。')}</details></div>`}
+            ${field('用于匹配的技能词', textArea('skills', (profile.skills ?? []).join('\n'), 'rows="3" maxlength="12000" placeholder="例如 SQL、项目管理、Power BI"'), '可用换行或逗号分开，用于与岗位描述比对。')}</details></div>`}
           <details class="setup-disclosure"><summary>求职意向细节（选填）</summary><div class="form-grid">
             ${field('期望行业', input('industry', intentLine('期望行业'), 'maxlength="80" placeholder="例如 互联网、金融"'))}
             ${field('到岗时间', input('availability', intentLine('到岗时间'), 'maxlength="60" placeholder="例如 一个月内、随时"'))}
@@ -1198,7 +2146,7 @@ function renderMatchEditor() {
             ${field('用工类型', dropdown('type', types, profile.type))}
             ${field('岗位学历要求上限', dropdown('maxDegree', { ...degreeOptions, '': '不限' }, profile.maxDegree))}
             ${field('最低匹配度（%）', input('minMatch', profile.minMatch, 'type="number" min="0" max="100"'))}
-            ${field('排除公司', input('excluded', profile.excluded.join('，'), 'placeholder="用逗号分隔"'), '', true)}
+            ${field('排除公司', input('excluded', (profile.excluded ?? []).join('，'), 'placeholder="用逗号分隔"'), '', true)}
             ${field('排除招聘词', input('blockedTerms', (profile.blockedTerms ?? []).join('，'), 'placeholder="例如 外包、驻场、大小周"'), '命中职位名称或描述的词会排除该岗位。', true)}
             <label class="check span2"><input type="checkbox" name="showUncertain" ${profile.showUncertain ? 'checked' : ''}>保留有条件待确认的岗位</label>
           </div></details>
@@ -1207,7 +2155,8 @@ function renderMatchEditor() {
       </div>
       <div class="setup-footer actions">
         ${btn('收起表单', 'close-editor', '', 'text')}
-        <span class="profile-unsaved profile-save-status" hidden>有未保存的修改</span>
+        ${isManualResume ? btn('保存草稿', 'save-manual-draft', 'bookmark', 'secondary') : ''}
+        <button type="button" class="profile-unsaved profile-save-status" data-action="locate-unsaved" hidden>有未保存的修改</button>
         <button class="button primary" type="submit" value="${desktop?'save':'search'}">${desktop ? '保存求职条件' : '保存并查找岗位'} ${icon('chevron')}</button>
         ${desktop && state.collection?.sources.length ? '<button class="button secondary" type="submit" value="search">保存并同步已授权来源</button>' : ''}
       </div>
@@ -1221,8 +2170,11 @@ const imageResume = /\.(?:png|jpe?g|webp|bmp)$/i;
 const pdfResume = /\.pdf$/i;
 
 function currentResumeFile() {
+  if (!resumeLibrary.length && !resumeReplacement) return null;
   if (resumeReplacement) return selectedResume;
-  return pendingProfile?.id !== '' && savedResume?.profileId === state.profile.id ? savedResume : null;
+  if (!savedResume?.linked || pendingProfile?.id === '') return null;
+  const linkedIds = linkedResumeIds();
+  return savedResume.profileId === state.profile.id || linkedIds.includes(savedResume.profileId) ? savedResume : null;
 }
 
 function parsedResumeText() {
@@ -1231,22 +2183,22 @@ function parsedResumeText() {
 }
 
 function selectedResumeCard() {
+  if (editorMode === 'manual') return '';
   const resume = currentResumeFile();
   const text = parsedResumeText();
   if (!resume && !text) return '';
-  const name = resume?.name;
-  const format = name?.split('.').at(-1).toUpperCase();
+  const name = resume?.name ?? '我的简历';
+  const format = name.includes('.') ? name.split('.').at(-1).toUpperCase() : '';
   const available = Boolean(resume && resume.available !== false);
-  const clear = resumeReading || busy ? 'disabled' : '';
-  const detail = available ? (resumeReplacement ? '已解析，待保存' : '已保存') + ' · ' + Math.max(1, Math.round(resume.size / 1024)) + ' KB' :
-    resume ? '简历文件无法读取，请重新上传。' : '仅保存了简历文字，重新上传可预览文件。';
-  return `<section class="resume-file" aria-label="已保存的简历"><div class="resume-file-name"><span class="resume-file-icon">${icon('file')}</span>
-    <div><div class="resume-file-title"><strong>${escape(name ?? '我的简历')}</strong>${format ? tag(format, 'resume-file-format') : ''}</div>
-    <p>${detail}</p></div></div><div class="actions">
-      ${btn('预览', 'preview-resume', '', 'primary', available || text ? '' : 'disabled')}
-      ${btn('重新上传', 'replace-resume', '', 'secondary', clear)}
-      ${btn('移除', 'remove-resume', '', 'secondary resume-remove', clear)}
-    </div></section>`;
+  const detail = available ? (resumeReplacement ? '已解析' : '已保存到简历资料库') + ' · ' + Math.max(1, Math.round(resume.size / 1024)) + ' KB' :
+    resume ? '简历文件暂时无法读取，请从上方列表重新选择。' : '当前只录入了简历文字内容。';
+  return `<article class="resume-library-item is-current" aria-label="当前编辑的简历">
+    <div class="resume-library-select">
+      <span class="resume-library-name"><strong>${escape(name)}</strong>${tag('当前编辑', 'neutral')}${format ? tag(format, 'neutral resume-file-format') : ''}</span>
+      <span class="resume-library-meta">${escape(detail)}</span>
+    </div>
+    <div class="resume-library-progress" aria-hidden="true"></div>
+    <div class="actions resume-library-actions"></div></article>`;
 }
 
 function repaintResumeFile() {
@@ -1257,9 +2209,12 @@ function repaintResumeFile() {
   }
   const form=$('#resume-form');
   if (!form) return;
-  $('#resume-drop', form).hidden = !panel.hidden;
-  form.elements.resumeFile.disabled=resumeReading;
-  $('button[type="submit"]',form).disabled=resumeReading;
+  $('#resume-drop', form).hidden = jobTab !== 'upload';
+  if (form.elements.resumeFile) form.elements.resumeFile.disabled=resumeReading;
+  document.querySelectorAll('form[data-form="resume"], form[data-form="resume-paste"]').forEach((item) => {
+    const submit = $('button[type="submit"]', item);
+    if (submit) submit.disabled = resumeReading;
+  });
   const reparse = $('[data-action="reparse-resume"]', main);
   if (reparse) reparse.hidden = !parsedResumeText();
   const status=$('#import-status');
@@ -1300,7 +2255,7 @@ function removeResumeDialog() {
   const resume = currentResumeFile();
   if ((!resume && !parsedResumeText()) || resumeReading || busy) return;
   currentDialogJob = null;
-  showDialog('移除简历？', `<p>将移除工作台中的简历文件和预览文字。已填写的求职资料可继续用于岗位匹配。</p>
+  showDialog('移除简历？', `<p>将移除工作台中的简历文件和预览文字。如果这是最后一份简历，相关解析内容也会一并清除。</p>
     <div class="actions spaced">${btn('取消', 'cancel-resume-removal', '', 'secondary', 'autofocus')}
     ${btn('移除简历', 'confirm-resume-removal', '', 'danger')}</div>`);
   $('[data-action="cancel-resume-removal"]', dialog).onclick = () => dialog.close();
@@ -1309,6 +2264,7 @@ function removeResumeDialog() {
     if (currentResumeFile() !== resume) return;
     if (resumeReplacement) {
       releaseResumeFile();
+      setSavedResume(null);
       resumeReplacement = true;
     } else {
       const {id} = state.profile;
@@ -1329,9 +2285,10 @@ function removeResumeDialog() {
       $('#resume-intake').hidden = false;
     }
     repaintResumeFile();
+    updateProfileProgress(null);
     const source = $('#resume-intake').hidden ? $('[data-action="resume-profile"]') : $('#resume-form').elements.resumeFile;
     source?.focus({ preventScroll: true });
-    notify('简历已移除。已填写的求职资料保留。');
+    notify('简历已移除，相关解析内容已清除。');
   });
 }
 
@@ -1503,7 +2460,7 @@ async function parseAndFill(form, values, {reparse=false}={}) {
   } finally {
     if (request === resumeRequest) {
       resumeReading = false;
-      form.elements.resumeFile.value = '';
+      if (form.elements.resumeFile) form.elements.resumeFile.value = '';
       repaintResumeFile();
       updateProfileProgress();
     }
@@ -1529,25 +2486,63 @@ function renderFinding(synchronize) {
 let sourcesVersion = 0;
 const taskStates = { queued: '排队中', running: '同步中', waiting: '等待原站验证', suspended: '已暂停', done: '已完成', cancelled:'已取消' };
 
+function smartConnectIntent() {
+  const intent = boardIntent() || {};
+  const title = [...(intent.titles ?? [])].find((item) => String(item).trim());
+  const city = [...(intent.cities ?? [])].find((item) => String(item).trim());
+  if (!title) throw new Error('请先保存求职岗位，再智能接入来源。');
+  return { title: String(title).slice(0, 120), city: city ? String(city).slice(0, 120) : '' };
+}
+
+function confirmAdapterInstall(rule, proceed) {
+  const name = rule?.name || '该来源';
+  const detail = [['许可说明', rule?.permissionUrl || '未填写'], ['岗位列表', rule?.startUrl || rule?.url || '来源首页']]
+    .map(([label, value]) => `<div><span>${label}</span><br>${escape(value)}</div>`).join('');
+  confirmJobAction('确认接入授权来源',
+    `<p>确认「${escape(name)}」允许本工作台按以下地址自动读取岗位？</p><div class="auth-confirm">${detail}</div>
+     <p class="form-note">接入后可在「定时任务」选择这个来源。</p>`,
+    '确认接入', async () => {
+      await api('adapter/install', 'POST', { ...rule, confirmed: true });
+      await proceed();
+    });
+}
+
+async function afterAdapterInstall(message) {
+  state = await api('state');
+  if (page === 'sources') renderSources();
+  if (page === 'tasks') void refreshTasks();
+  notify(message);
+}
+
+async function smartConnectSource(id) {
+  const intent = smartConnectIntent();
+  const rule = await api('adapter/smart', 'POST', { id, ...intent });
+  confirmAdapterInstall(rule, () => afterAdapterInstall(`已按「${intent.title}${intent.city ? ' · ' + intent.city : ''}」生成岗位列表并接入。`));
+}
+
 function sourceRow(item) {
   const attrs = 'data-id="' + escape(item.id) + '"';
+  const authAttrs = 'data-id="' + escape(item.authorizationId || item.id) + '"';
+  const jobAttrs = 'data-id="' + escape(item.authorizationId || item.id) + '"';
   const pending = item.loginPending && !item.authenticated;
   const loginLabels = { '待原站确认':'登录未确认', '未检测到登录凭据':'未登录', '已检测到登录凭据':'已登录',
     '本次登录已确认':'已登录', '登录已手动确认':'已手动确认', '暂时无法读取登录状态':'暂无法读取' };
   const login = pending ? '待确认登录' : loginLabels[item.state] || item.state;
   const openLabel = item.windowOpen ? '返回原站' : item.authenticated ? '继续找岗位' : '打开原站';
   return `<article class="source-card source-row" data-source-key="${escape(item.id)}">
-    <div class="source-identity"><span class="source-mark">${icon('layers')}</span><div class="source-card-title"><h3>${escape(item.name)}</h3>
-      <small>${item.windowOpen?'原站窗口已打开':item.mode==='authorized'?'支持授权同步':'浏览与手动导入'}</small></div></div>
+    <div class="source-identity"><span class="source-mark">${icon('layers')}</span><div class="source-card-title"><h3>${escape(item.name)}${item.authorized ? tag('已授权同步','source-signed-in') : ''}</h3>
+      <small>${item.windowOpen?'原站窗口已打开':item.authorized?'手动提取与授权同步':'浏览与手动导入'}</small></div></div>
     <div class="source-account"><span class="source-cell-label">账号</span>
       ${item.canLogin ? tag(login, pending?'warning':item.authenticated?'source-signed-in':'neutral', item.state) : '<small class="muted">无需登录操作</small>'}
       ${item.canLogin && !item.authenticated ? btn(pending?'确认登录':'登录账号',pending?'account-confirm':'account-login','','text',attrs) : ''}</div>
     <div class="source-library"><span class="source-cell-label">已导入</span>
-      ${item.jobCount ? btn(`<strong>${item.jobCount}</strong><span> 条岗位</span>${icon('chevron')}`,'account-jobs','','text',attrs+' aria-label="查看已导入的 '+escape(item.name)+' 岗位"') : '<span class="muted">0 条岗位</span>'}</div>
+      ${item.jobCount ? btn(`<strong>${item.jobCount}</strong><span> 条岗位</span>${icon('chevron')}`,'account-jobs','','text',jobAttrs+' aria-label="查看已导入的 '+escape(item.name)+' 岗位"') : '<span class="muted">0 条岗位</span>'}</div>
     <div class="source-row-actions"><div class="actions">
       ${item.windowOpen ? btn('提取当前页','account-capture','file','primary',attrs) : ''}
       ${btn(openLabel,'account-browse','external',item.windowOpen?'secondary':'primary',attrs)}
-      ${item.canPasteLink ? btn('粘贴岗位链接','account-paste','link','text',attrs) : ''}</div></div></article>`;
+      ${item.canPasteLink ? btn('粘贴岗位链接','account-paste','link','text',attrs) : ''}
+      ${item.canSmartConnect ? btn('导入授权','source-smart-connect','spark','text',attrs+' title="按当前求职意向生成筛选后的岗位列表并导入授权"') : ''}
+      ${item.revokeId ? btn('撤销授权','adapter-revoke','','text',authAttrs) : ''}</div></div></article>`;
 }
 
 function sourceImportCard(item) {
@@ -1561,36 +2556,24 @@ function sourceImportCard(item) {
       ${item.jobCount ? btn(`查看已导入 ${item.jobCount} 条`,'account-jobs','','text',attrs) : ''}</div></div></article>`;
 }
 
-function sourceSyncList(accounts, tasks) {
-  const authorized = accounts.filter(item=>item.mode==='authorized');
-  if (!authorized.length) return '<p class="source-sync-empty">暂无已授权来源。导入获许可的规则后，可在这里同步或创建定时计划。</p>';
-  return authorized.map(item=>{
-    const task = tasks.find(task=>task.platformId===item.id && !['done','cancelled'].includes(task.status));
-    const attrs = 'data-id="' + escape(item.id) + '"';
-    return `<div class="source-sync-item" data-source-key="${escape(item.id)}"><div><strong>${escape(item.name)}</strong>
-      <small>${task ? escape(taskStates[task.status] || task.status) : '已授权同步'}</small></div><div class="actions">
-      ${task ? '' : btn('立即同步','task-start','','secondary',attrs)}${item.custom ? btn('撤销授权','adapter-revoke','','text',attrs) : ''}</div></div>`;
-  }).join('');
-}
-
 async function refreshSources() {
   const token = ++sourcesVersion;
   try {
-    const { accounts, tasks } = await api('accounts');
+    const { accounts } = await api('accounts');
     if (page !== 'sources' || token !== sourcesVersion || !$('#account-list')) return;
     const sourceFocus=document.activeElement.closest('[data-source-key]');
     const action=document.activeElement.dataset.action;
-    const sites=accounts.filter(item=>!item.importOnly), imports=accounts.filter(item=>item.article||item.mini);
+    const visibleIds=new Set(accounts.map(item=>item.id));
+    const sites=accounts.filter(item=>!item.importOnly && (!item.baseId || !visibleIds.has(item.baseId)));
+    const imports=accounts.filter(item=>item.article||item.mini);
     $('#account-list').innerHTML = sites.length ? '<div class="source-directory-head" aria-hidden="true"><span>网站</span><span>账号</span><span>已导入</span><span>岗位操作</span></div>' + sites.map(sourceRow).join('') :
       '<p class="muted">导入来源配置后即可打开原站。</p>';
     $('#import-list').innerHTML=imports.map(sourceImportCard).join('');
     $('#import-channels').hidden=!imports.length;
-    $('#source-sync-list').innerHTML=sourceSyncList(accounts,tasks);
     if(sourceFocus&&action) $(`[data-source-key="${CSS.escape(sourceFocus.dataset.sourceKey)}"] [data-action="${CSS.escape(action)}"]`,main)?.focus({preventScroll:true});
   } catch (error) {
     if (page === 'sources' && token === sourcesVersion && $('#account-list')) {
       $('#account-list').textContent = '读取来源失败。' + error.message;
-      $('#source-sync-list').textContent = '暂时无法读取同步来源。';
     }
   }
 }
@@ -1601,12 +2584,12 @@ function renderSources() {
       <section class="panel pad source-directory-panel"><div class="section-top"><div><h2>招聘网站</h2><p>打开原站找岗位，或直接粘贴职位详情链接。</p></div></div>
         <div id="account-list" class="source-cards source-directory"><p class="muted">正在读取来源…</p></div></section>
       <div class="source-support-layout">
+        <section class="panel pad source-online-panel"><details class="setup-disclosure"><summary>在线查询国内招聘网站</summary>
+          <div id="website-results" aria-label="招聘网站线索">${renderWebsiteResults()}</div></details></section>
         <section id="import-channels" class="panel pad" hidden><div class="section-top"><h2>文章与分享导入</h2></div>
           <div id="import-list" class="source-import-list"></div></section>
-        <section class="panel pad source-sync-panel"><div class="section-top"><h2>授权同步</h2></div>
-          <div id="source-sync-list"><p class="muted">正在读取同步来源…</p></div>
-          <div class="actions source-sync-footer"><a class="button secondary" href="#tasks">${icon('clock')}管理定时任务</a>
-            ${btn('导入来源规则','adapter-install','','text')}</div></section>
+        <section class="panel pad source-batch-panel"><div class="section-top"><div><h2>批量导入岗位</h2><p>把 AI 查找结果一次导入岗位看板。</p></div></div>
+          <div class="actions">${btn('粘贴岗位数据', 'batch-import', 'upload', 'secondary')}</div></section>
       </div>
     </div>`;
   void refreshSources();
@@ -1614,8 +2597,7 @@ function renderSources() {
 
 let taskWorkspace, taskPlanId, taskDraft, taskFormBaseline, taskRefreshVersion=0, taskRecordScope='all', taskStatusScope='all', taskEditorNeedsRefresh=false;
 const scheduleModes={off:'仅手动运行',fixed:'每天固定时间',window:'每天在时段内运行一次'};
-const scheduleRules={off:'保存后，可随时点「立即运行」执行一次。',fixed:'每天在设定的这一分钟触发。工作台未开启或休眠错过时，等到下一天。',
-  window:'每天在所选时段内安排一个触发时间。错过整个时段后，等到下一天。'};
+const scheduleRules={off:'保存后可随时手动运行。',fixed:'每天此时运行一次，错过顺延到次日。',window:'每天在时段内运行一次，错过顺延到次日。'};
 const taskIdAttrs=id=>'data-id="'+escape(id)+'"';
 const liveTask=task=>!['done','cancelled'].includes(task.status);
 const taskPlan=()=>taskWorkspace?.schedules.find(plan=>plan.id===taskPlanId);
@@ -1636,7 +2618,7 @@ function scheduleSummary(plan) {
   if (!plan) return '保存计划后可运行。';
   const direction=taskWorkspace.directions.find(item=>item.id===plan.profileId);
   const allowed=taskWorkspace.syncSources.filter(item=>plan.sourceIds.includes(item.id));
-  if (!direction?.eligible || !allowed.length) return '<strong>计划待修正</strong><p>请核对求职方向和来源授权。</p>';
+  if (!direction?.eligible || !allowed.length) return '<strong>计划待修正</strong><p>请核对求职意向和来源授权。</p>';
   return `<strong>${plan.paused ? '自动触发已暂停' : plan.nextAt ? '下次触发 · '+escape(formatDate(plan.nextAt,true)) : '等待手动运行'}</strong>
     <p>${escape(direction.name)} · ${escape(allowed.map(item=>item.name).join('、'))}</p>`;
 }
@@ -1692,7 +2674,8 @@ function renderTaskRecords() {
 }
 
 function scheduleValues(form) {
-  return {id:form.elements.id.value,name:form.elements.name.value.trim(),profileId:form.elements.profileId.value,
+  const profileIds=[...new Set([...new FormData(form).getAll('profileIds')].filter(Boolean))];
+  return {id:form.elements.id.value,name:form.elements.name.value.trim(),profileIds,profileId:profileIds[0] ?? '',
     mode:form.elements.mode.value,start:form.elements.start.value,end:form.elements.end.value,sourceIds:[...new FormData(form).getAll('sourceIds')],
     paused:form.elements.planPaused?.checked===true};
 }
@@ -1711,12 +2694,14 @@ function updateScheduleForm() {
   form.elements.end.disabled=mode!=='window';
   $('#schedule-start-label').textContent=mode==='window'?'时段开始':'每天运行时间';
   $('#schedule-rule-note').textContent=scheduleRules[mode];
-  $('#schedule-direction-note').textContent=directionDetails(taskWorkspace.directions.find(item=>item.id===values.profileId));
+  $('#schedule-direction-note').textContent=values.profileIds
+    .map(id=>taskWorkspace.directions.find(item=>item.id===id))
+    .filter(Boolean).map(directionDetails).join('；');
   const hasSource=values.sourceIds.some(id=>taskWorkspace.syncSources.some(item=>item.id===id));
   const currentSources=plan?.sourceIds.some(id=>taskWorkspace.syncSources.some(item=>item.id===id));
-  const validDirection=taskWorkspace.directions.some(item=>item.id===values.profileId && item.eligible);
-  const allowDraft=!hasSource && values.paused===true;
-  $('button[type=submit]',form).disabled=!validDirection || (!hasSource && !allowDraft);
+  const validDirection=values.profileIds.length>0 && values.profileIds.every(id=>
+    taskWorkspace.directions.some(item=>item.id===id && item.eligible));
+  $('button[type=submit]',form).disabled=!validDirection || !hasSource;
   $('[data-action=schedule-run]',form).disabled=dirty || !plan || !currentSources || !validDirection;
   $('[data-action=schedule-reset]',form).hidden=!dirty;
   const pause=$('[data-action=schedule-pause]');
@@ -1727,21 +2712,22 @@ function updateScheduleForm() {
 function renderTaskEditor() {
   const plan=taskPlan();
   const {directions,syncSources}=taskWorkspace;
-  const eligible=directions.filter(item=>item.eligible);
-  const defaults={name:'',profileId:eligible.length===1?eligible[0].id:'',mode:'off',start:'09:00',end:'11:00',sourceIds:[]};
+  const eligible=[...new Map(directions.filter(item=>item.eligible).map(item=>[item.id,item])).values()];
+  const defaults={name:'',mode:'off',start:'09:00',end:'11:00',sourceIds:[]};
   const value={...defaults,...plan,...taskDraft};
+  if (!taskDraft) value.profileIds=pendingTaskProfileIds ?? (pendingTaskProfileId ? [pendingTaskProfileId] : plan?.profileIds ?? (plan?.profileId ? [plan.profileId] : eligible.length===1 ? [eligible[0].id] : []));
+  if (!Array.isArray(value.profileIds)) value.profileIds=[];
   const authorized=new Set(syncSources.map(item=>item.id));
   const revoked=plan?.sourceIds.filter(id=>!authorized.has(id)) ?? [];
-  const profileOptions={'':'选择已经保存的求职方向',...Object.fromEntries(eligible.map(item=>[item.id,`${item.name} · ${directionDetails(item)}`]))};
-  if (plan?.profileId && !eligible.some(item=>item.id===plan.profileId)) value.profileId='';
+  const profileChoices=eligible.map(item=>`<label class="check profile-choice"><input type="checkbox" name="profileIds" value="${escape(item.id)}" ${value.profileIds.includes(item.id)?'checked':''}><span>${escape(item.name)} · ${escape(directionDetails(item))}</span></label>`).join('') || '<p class="form-note">暂未从简历解析出可用的求职意向。</p>';
   $('#schedule-editor').innerHTML=`<div class="section-top"><h2>${plan?'编辑计划':'新建计划'}</h2><div class="actions">
     ${plan && plan.mode!=='off'?btn(plan.paused?'恢复自动触发':'暂停自动触发','schedule-pause','','text',taskIdAttrs(plan.id)):''}
     ${plan?btn('删除计划','schedule-remove','','text',taskIdAttrs(plan.id)):''}</div></div>
     <div class="notice schedule-status" id="schedule-summary" role="status">${scheduleSummary(plan)}</div>
     <form data-form="schedule" class="stack">${input('id',plan?.id||'','type="hidden"')}
       ${field('任务名称',input('name',value.name,'maxlength="80" required placeholder="例如 工作日上午查看上海数据岗"'))}
-      <div>${field('使用哪个求职方向',dropdown('profileId',profileOptions,value.profileId,'required id="schedule-profile"'))}
-        <p class="form-note schedule-linked"><span id="schedule-direction-note"></span> <a href="#profile">${eligible.length?'管理或新建求职方向':'去保存求职方向'}</a></p></div>
+      <div>${field('使用哪些求职意向（可多选）',`<div class="profile-choice-list" id="schedule-profile">${profileChoices}</div>`)}
+        <p class="form-note schedule-linked"><span id="schedule-direction-note"></span> <a href="#profile">${eligible.length?'管理或新建求职意向':'去保存求职意向'}</a></p></div>
       ${field('运行规则',dropdown('mode',scheduleModes,value.mode,'id="schedule-mode"'))}
       <p id="schedule-rule-note" class="form-note"></p>
       <div class="form-grid" id="schedule-times">
@@ -1749,10 +2735,10 @@ function renderTaskEditor() {
         <div id="schedule-end">${field('时段结束',input('end',value.end,'type="time" required'))}</div></div>
       ${field('','<label class="check" id="schedule-pause-row"><input type="checkbox" name="planPaused" '+(plan?.paused?'checked':'')+'>保存后暂不启用</label>')}
       <fieldset class="schedule-sources"><legend>同步来源</legend>
-        ${syncSources.length?syncSources.map(item=>`<label class="check"><input type="checkbox" name="sourceIds" value="${escape(item.id)}" ${value.sourceIds.includes(item.id)?'checked':''}>${escape(item.name)}</label>`).join('')
-        :`<div class="schedule-source-guide">
-          <p class="form-note">暂无授权来源，定时同步暂不可用；手动提取岗位不受影响。</p>
-          <div class="actions"><a class="button secondary" href="#sources">去添加授权来源</a></div></div>`}
+        <div class="schedule-source-list">${syncSources.length?syncSources.map(item=>`<label class="check"><input type="checkbox" name="sourceIds" value="${escape(item.id)}" ${value.sourceIds.includes(item.id)?'checked':''}>${escape(item.name)}</label>`).join('')
+        :'<p class="form-note">还没有授权来源，可从下面两个入口接入。</p>'}</div>
+        <div class="schedule-source-actions"><a class="button text" href="#sources">${icon('layers')}从来源与账号接入</a>
+          ${btn('智能接入授权来源','smart-adapter','plus','text')}</div>
         ${revoked.length?'<p class="form-note">已失去同步授权 · '+escape(revoked.map(id=>plan.sourceNames?.[id]||state.sourceNames[id]||id).join('、'))+'</p>':''}
       </fieldset>
       <p class="form-note schedule-linked">北京时间 · 自动触发需工作台保持开启</p>
@@ -1762,6 +2748,8 @@ function renderTaskEditor() {
   const rendered=scheduleValues($('form[data-form=schedule]'));
   if (!taskDraft) taskFormBaseline=JSON.stringify(rendered);
   updateScheduleForm();
+  pendingTaskProfileId = null;
+  pendingTaskProfileIds = null;
 }
 
 function renderTaskPlans() {
@@ -1774,7 +2762,7 @@ function renderTaskPlans() {
       <div class="schedule-plan-actions">
         ${plan.mode!=='off'?btn(plan.paused?'启用':'停用','schedule-toggle','','text',attrs):''}
         ${btn('删除','schedule-remove','','text',attrs)}</div></div>`;
-  }).join('') || '<p class="muted">尚未保存计划。点右上角「新建计划」创建第一份；创建后默认启用，也可勾选「保存后暂不启用」，稍后在列表一键启用。</p>';
+  }).join('') || '<p class="muted">还没有计划，点右上角「新建计划」创建。</p>';
 }
 
 async function refreshTasks(forceEditor=false) {
@@ -1799,21 +2787,40 @@ async function refreshTasks(forceEditor=false) {
 }
 
 function renderTasks() {
-  main.innerHTML=header('定时任务','按已保存的求职方向和来源执行同步，查看进度并处理原站验证。',btn('新建计划','schedule-new','plus','primary'),true)+
+  main.innerHTML=header('定时任务','按计划同步岗位，处理验证并查看运行记录。',btn('新建计划','schedule-new','plus','primary'),true)+
     `<div id="schedule-workspace" class="schedule-workspace"><div class="schedule-layout">
       <section class="panel pad"><h2>我的计划</h2><div id="schedule-plans" class="schedule-plans"></div></section>
       <section class="panel pad" id="schedule-editor"><p class="muted" role="status">正在读取计划…</p></section></div>
       <section class="panel pad schedule-records"><div class="section-top"><h2>运行记录</h2>
         <div class="actions">${dropdown('taskRecordScope',{all:'全部计划',current:'当前计划'},taskRecordScope,'id="task-record-filter" aria-label="按计划筛选运行记录"')}
         ${dropdown('taskStatusScope',{all:'全部状态',active:'进行中或待继续',done:'已完成或已取消'},taskStatusScope,'id="task-status-filter" aria-label="按状态筛选运行记录"')}</div></div>
-      <p class="form-note">任务并行执行，同一来源同时只跑一个；最多 <span id="task-parallel-limit">2</span> 个任务并行。原站要求验证时请在弹窗中处理。</p><div id="task-list"></div>
+      <p class="form-note">同一来源同时只跑一个，最多 <span id="task-parallel-limit">2</span> 个并行；验证时按弹窗处理。</p><div id="task-list"></div>
       <details class="setup-disclosure" id="other-source-tasks" hidden><summary>其他来源同步</summary><div id="other-source-tasks-list"></div></details></section></div>`;
   void refreshTasks();
 }
 
+function smartAdapterDialog() {
+  currentDialogJob = null;
+  showDialog('智能接入授权来源', `<p>列表里没有的招聘网站，只需填写首页网址。系统会自动识别域名，并按当前求职意向生成筛选后的岗位列表地址和通用提取规则。</p>
+    <form data-form="smart-adapter" class="stack">
+      ${field('招聘网站首页', input('url', '', 'type="url" required placeholder="https://www.example.com/"'))}
+      ${field('岗位列表地址（可选）', input('startUrl', '', 'type="url" placeholder="留空则按当前求职意向生成"'))}
+      ${field('许可说明链接（可选）', input('permissionUrl', '', 'type="url" placeholder="留空则使用网站首页"'))}
+      ${field('来源名称（可选）', input('name', '', 'maxlength="80" placeholder="留空则自动识别域名"'))}
+      <p class="form-note">智能生成的是通用读取规则。接入后仍需在原站完成登录/验证；若页面结构特殊，可再用高级 JSON 规则调整。</p>
+      <div class="actions"><button class="button primary" type="submit">智能生成并接入</button>
+        ${btn('导入授权规则', 'adapter-install', '', 'text')}</div>
+    </form>`);
+}
+
 function importAdapterDialog() {
   currentDialogJob = null;
-  showDialog('导入自定义规则', `<p>规则由已授权的来源提供，或按模板填写。它定义原站域名、字段、职位链接及允许同步的范围。已有国内来源可直接使用。</p>
+  showDialog('导入授权规则', `<p>规则由允许自动读取的招聘网站或管理员提供。它定义原站域名、字段、职位链接及许可说明；没有许可说明的网站不能创建自动同步规则。</p>
+    <details class="setup-disclosure adapter-guide"><summary>不知道每个字段填什么？</summary><div class="form-note">
+      <p>必填：<strong>id</strong>（英文小写唯一标识）、<strong>name</strong>（显示名称）、<strong>mode</strong>（自动同步填 authorized）、<strong>domains</strong>（允许域名）、<strong>url</strong>（网站首页）、<strong>permissionUrl</strong>（许可说明链接）、<strong>startUrl</strong>（岗位列表起始页）。</p>
+      <p>有授权的岗位接口时填 <strong>network</strong>，至少包含 url、items、fields.title、fields.url；没有接口时填 <strong>dom</strong>，用页面元素选择器提取岗位。</p>
+      <p>loginUrl / loginCookie 只有需要登录时才填。detailPattern 用来识别职位详情页。不要照抄 example.org 示例，除非你真的拥有这个测试站点。</p>
+    </div></details>
     <div class="actions">${btn('下载 JSON 模板','adapter-template','download','secondary')}</div><form data-form="desktop-adapter"><div class="stack">
     ${field('选择 JSON 文件', '<input name="file" type="file" accept=".json,application/json">')}
     ${field('或粘贴 JSON', textArea('json', '', 'rows="8" maxlength="64000"'))}
@@ -1842,9 +2849,8 @@ function profileCard(profile, activeProfileId) {
 function renderModels() {
   main.innerHTML=header('AI 模型','管理岗位精排与文章解析使用的模型连接。',btn('添加模型','model-config','spark','primary'),true)+
     `<div class="stack source-workspace spaced"><section class="panel pad"><h2>当前连接</h2>
-      <p class="model-connection-name">${state.funnel.configured?escape(state.funnel.provider+' · '+state.funnel.model):'尚未配置模型，岗位继续使用本地匹配。'}</p>
-      <p id="model-usage" class="form-note" role="status"></p>
-      <div id="model-quota-warn" hidden></div></section>
+      <p class="model-connection-name">${state.funnel.configured?escape(state.funnel.provider+' · '+state.funnel.model):'尚未配置模型，岗位继续使用条件匹配。'}</p>
+      <p id="model-usage" class="form-note" role="status"></p></section>
       <section class="panel pad"><div class="section-top"><h2>已保存的模型</h2>
         <span class="form-note">可保存多份模型，随时启用切换、测试或删除。</span></div>
         <div id="model-profile-list"><p class="muted">正在读取…</p></div>
@@ -1854,7 +2860,7 @@ function renderModels() {
       <p class="form-note">${state.funnel.consent?'已授权向当前模型服务发送脱敏的职业资料以评估岗位。':(state.funnel.configured?'尚未向当前模型服务授权。启用 AI 精排前需确认资料授权。':'AI 精排需在岗位匹配页确认资料授权。')}</p>
       <div class="actions">${state.funnel.consent?btn('撤销 AI 评估授权','revoke-ranking','','secondary'):
         (state.funnel.configured?btn('授权资料评估','ranking-consent-dialog','','secondary'):'<a class="button text" href="#jobs">前往岗位匹配</a>')}</div></section></div>`;
-  const usage=$('#model-usage'),warn=$('#model-quota-warn');
+  const usage=$('#model-usage');
   void api('model/profiles').then(data=>{
     const list=$('#model-profile-list'); if(!list.isConnected)return;
     list.innerHTML=data.profiles.length?data.profiles.map(profile=>profileCard(profile,data.activeProfileId)).join(''):
@@ -1863,15 +2869,7 @@ function renderModels() {
     if (saveCurrent) saveCurrent.hidden=Boolean(data.activeProfileId)||!state.funnel.configured;
   }).catch(error=>{const list=$('#model-profile-list'); if(list)list.textContent=error.message;});
   void api('model/config').then(data=>{
-    if(usage.isConnected)usage.textContent='今日用量 '+data.usage.toLocaleString()+' / '+data.cap.toLocaleString()+' token';
-    if (warn?.isConnected && data.cap>0 && data.usage/data.cap>=0.8) {
-      warn.hidden=false;
-      const percent=Math.round(data.usage/data.cap*100);
-      const others=data.profiles.filter(item=>!item.active);
-      warn.innerHTML='<p class="notice warning">'+(data.usage>=data.cap
-        ?'今日额度已用尽（'+percent+'%），AI 评估已回落本地匹配。'+(others.length?'可在下方一键启用其他模型继续；':'')+'也可明日后自动恢复。'
-        :'今日额度已用 '+percent+'%，临近上限。'+(others.length?'建议启用下方其他已保存的模型，':'')+'或提高每日限额。')+'</p>';
-    }
+    if (usage.isConnected) usage.textContent = '今日已记录 ' + data.usage.toLocaleString() + ' token，仅作统计，不设应用内上限。';
   }).catch(error=>{if(usage.isConnected)usage.textContent=error.message;});
 }
 
@@ -1909,11 +2907,13 @@ async function modelConfigDialog(profileId='') {
         ${field('API 地址',input('endpoint',savedCustom?connection.endpoint:'','type="url" required maxlength="1000" placeholder="https://服务商域名/v1" spellcheck="false"'))}
         <label class="check span2"><input type="checkbox" name="exactEndpoint" ${connection?.exactEndpoint?'checked':''}>使用填写的完整接口地址</label>
         ${field('模型列表地址（选填）',input('catalog',savedCustom?connection.catalog:'','type="url" maxlength="1000" placeholder="https://服务商域名/v1/models" spellcheck="false"'),'须与 API 地址同源。',true)}
-        ${field('JSON 输出',dropdown('outputFormat',{json:'接口 JSON 模式',prompt:'提示词要求 JSON'},connection?.outputFormat||'json'))}
         ${field('输出长度参数',dropdown('tokenLimit',{max_tokens:'max_tokens',max_completion_tokens:'max_completion_tokens'},connection?.tokenLimit||'max_tokens'))}
       </fieldset>
       <div class="model-fields">
         ${field('模型名称',input('model',model,'required maxlength="180" autocomplete="off" spellcheck="false"'))}
+        <div class="form-grid">
+          ${field('JSON 输出',dropdown('outputFormat',{json:'接口 JSON 模式',prompt:'提示词要求 JSON'},connection?.outputFormat||'json'))}
+        </div>
         <div class="model-list-controls"><button id="fetch-models" class="button secondary" type="button">获取可用模型</button>
           <label id="model-options" class="field" hidden><span>选择可用模型</span><select name="modelChoice"></select></label></div>
         <p id="model-catalog-status" class="form-note" role="status"></p>
@@ -1952,10 +2952,13 @@ async function modelConfigDialog(profileId='') {
     const saved=same&&hasSavedKey;
     elements.key.placeholder=saved?(profileId?'留空沿用此模型已保存的密钥。输入新密钥即可更换。':config.keyHint):'';
     elements.key.required=Boolean(provider)&&!saved&&!local;
-    const providerLabel=config.presets.find(item=>item.id===provider)?.name||(custom?elements.label.value.trim():'');
+    const selectedPreset=config.presets.find(item=>item.id===provider);
+    const providerLabel=selectedPreset?.name||(custom?elements.label.value.trim():'');
+    const canList=custom?Boolean(elements.catalog?.value.trim())||!elements.exactEndpoint?.checked:Boolean(selectedPreset?.catalog);
     $('#model-key-note',form).textContent=saved?'留空沿用已保存的密钥。输入新密钥即可更换。':
       local?'本机服务需要密钥时再填写。':
-      '「'+(providerLabel||'该服务商')+'」需要它签发的 API 密钥：填写后才能获取模型列表并调用。';
+      '「'+(providerLabel||'该服务商')+'」需要它签发的 API 密钥：填写后才能调用。'+
+        (canList?'填写后可获取模型列表。':'该服务商不支持自动获取模型列表，请手动填写模型名称。');
     listButton.disabled=!provider;
   }
   function invalidateModelList() {
@@ -2070,17 +3073,20 @@ function employerDialog(item = {}) {
 function openBatchImport() {
   currentDialogJob = null;
   if (!state.jobImport) {
-    showDialog('批量回传岗位', '<p>当前后台服务是旧版。请重启职途职达后再使用批量回传。</p>');
+    showDialog('批量导入岗位', '<p>当前后台服务是旧版。请重启职途职达后再使用批量导入。</p>');
     return;
   }
-  showDialog('批量回传岗位', `<p>把联网查找工具返回的多条岗位一次粘贴进来。预览时会校验原站链接、去重，并按当前求职条件计算匹配度。</p>
-    <div class="actions spaced">${btn('复制联网查找指令', 'copy-job-search', '', 'secondary')}</div>
+  const example = JSON.stringify([{
+    title: '示例岗位', company: '示例公司', location: '西安', salary: '人民币 15–20K/月',
+    url: 'https://example.com/job/1', description: '按原页填写职责和要求。'
+  }], null, 2);
+  showDialog('批量导入岗位', `<p>把指令发给 AI 搜索助手，再把返回结果粘贴到下方。按当前求职意向匹配后导入岗位看板。</p>
+    <div class="actions spaced">${btn('复制给 AI 的查找指令', 'copy-job-search', '', 'secondary')}${btn('填入示例', 'batch-example', '', 'text')}</div>
     <form data-form="batch-import" class="spaced">
-      ${field('粘贴岗位表格或 JSON', textArea('text', '', 'required rows="8" maxlength="250000" placeholder="每行一条，按制表符分隔：岗位、公司、地点、薪资、原站链接、简述"'),
-        '每批最多 50 条。支持工具返回的 JSON，以及从表格复制的制表符分隔内容。')}
+      ${field('粘贴 AI 返回的岗位数据', textArea('text', '', `required rows="8" maxlength="250000" data-example="${escape(JSON.stringify(example))}" placeholder="按 AI 返回的 JSON 原样粘贴，点「填入示例」可查看格式"`), '一次最多 50 条。')}
       <div data-batch-preview aria-live="polite"></div>
-      <div class="actions spaced"><button class="button secondary" type="submit" value="preview">预览匹配</button>
-        <button class="button primary" type="submit" value="save" disabled>确认回传</button></div>
+      <div class="actions spaced"><button class="button secondary" type="submit" value="preview">预览</button>
+        <button class="button primary" type="submit" value="save" disabled>导入到岗位看板</button></div>
     </form>`);
   const form = $('[data-form="batch-import"]');
   form.elements.text.addEventListener('input', () => {
@@ -2117,13 +3123,13 @@ async function submitJobBatch(form, preview) {
     return;
   }
   dialog.close();
-  view = state.collection ? 'tracked' : matchView();
+  jobTab = 'jobs';
+  view = 'collected-all';
   query = source = stage = '';
   pageIndex = 1;
-  if (state.collection && page !== 'tracker') location.hash = 'tracker';
-  else if (page === 'jobs' || page === 'tracker') renderJobPage();
+  if (page === 'jobs') renderJobPage();
   else location.hash = 'jobs';
-  notify('已回传 ' + result.added + ' 条。已存在 ' + result.duplicates + ' 条，跳过 ' + result.rows.length + ' 条无效或重复输入。');
+  notify('已导入 ' + result.added + ' 条到岗位看板。已存在 ' + result.duplicates + ' 条，跳过 ' + result.rows.length + ' 条无效或重复输入。');
 }
 
 function openClipReview(result) {
@@ -2205,9 +3211,9 @@ async function saveClipReview(form) {
 
 function manualDialog(draft) {
   currentDialogJob = null;
-  showDialog(draft ? '核对从浏览器带回的岗位' : '保存外部岗位',
-    `<p class="form-note flush">${draft ? '核对自动填入的内容，并补充工作城市。保存后会按简历或求职意向重新匹配，也可在投递跟进中查看。' :
-      '在招聘网站或公司官网看到想跟进的岗位，可以把链接存到这里。'}</p>
+  showDialog(draft ? '核对浏览器带回的岗位' : '录入岗位',
+    `<p class="form-note flush">${draft ? '核对自动填入的内容并保存，岗位会进入当前看板。' :
+      '粘贴岗位详情链接并填写岗位、公司；保存后进入当前岗位看板并按求职意向匹配。'}</p>
     <form data-form="manual" class="spaced"><div class="form-grid">
       ${draft ? '<input type="hidden" name="browserCapture" value="true">' : ''}
       ${field('岗位名称', input('title', draft?.title, 'required maxlength="300"'))}
@@ -2220,7 +3226,8 @@ function manualDialog(draft) {
       ${field('原站投递链接', input('applyUrl', '', 'type="url" maxlength="2000" placeholder="可留空"'))}
       ${field('联系链接或公开招聘邮箱', input('contactUrl', '', 'maxlength="2000" placeholder="可留空"'))}
       ${field('职位描述', textArea('description', '', 'maxlength="40000" placeholder="可粘贴原站公开描述，用于匹配"'), '', true)}
-    </div></details><div class="actions"><button class="button primary" type="submit">${draft ? '保存并匹配岗位' : '保存到投递跟进'}</button></div></form>`);
+    </div></details><div class="actions">${draft ? '' : '<a class="button secondary" href="#sources">从招聘网站提取</a>'}
+      <button class="button primary" type="submit">${draft ? '保存并匹配岗位' : '保存到岗位看板'}</button></div></form>`);
 }
 
 const jdListItem = /^([ \t]*)(?:[•●▪◦*+\-]\s+|(\d{1,3})[.、)）]\s*)(\S.*)$/u;
@@ -2259,7 +3266,7 @@ function jobSkillKeywords(description = '') {
 }
 
 function jobDescriptionMarkup(description) {
-  if (!description?.trim()) return '<p class="muted">暂无可显示的职位描述。</p>';
+  if (!description?.trim()) return '<p class="muted">原站未提供职位描述。可在下方「补充岗位资料」粘贴公开描述，补齐后重新参与技能匹配与 AI 评估。</p>';
   const blocks = [];
   for (const line of description.split(/\r?\n/)) {
     const item = line.match(jdListItem);
@@ -2269,6 +3276,60 @@ function jobDescriptionMarkup(description) {
     lines.push(item ? `<li${item[2] ? ` value="${Number(item[2])}"` : ''}>${escape(item[1] + item[3])}</li>` : escape(line));
   }
   return blocks.map(({kind, lines}) => kind === 'p' ? `<p>${lines.join('\n')}</p>` : `<${kind} class="job-jd-list">${lines.join('')}</${kind}>`).join('');
+}
+
+function jobDecisionSummary(job, match) {
+  const item = rankingRun?.items[job.id];
+  const [conclusion, style] = jobMatchConclusion(job, item);
+  const done = item?.status === 'done';
+  const positives = done ? rankingLines(item.highlights ?? item.strengths).slice(0, 4) : (match.reasons ?? []).slice(0, 4);
+  const checks = done ? rankingLines(item.risks ?? item.checks).slice(0, 4) :
+    [...(match.uncertain ?? []), ...(match.mismatch ?? [])].slice(0, 4);
+  const list = (lines, empty) => lines.length ? '<ul>' + lines.map((line) => '<li>' + escape(line) + '</li>').join('') + '</ul>' :
+    `<p class="muted">${empty}</p>`;
+  const score = item?.status === 'done' ? item.score : job.match?.score;
+  const advice = !Number.isFinite(score) ? '先补充求职条件，再看是否投递。' :
+    score >= 75 ? '条件相近，建议优先核对薪资和工作方式后投递。' :
+      score >= 55 ? '有部分匹配，建议先确认差异项再决定。' : '条件差异较大，建议先比较其他岗位。';
+  return `<section class="detail-section job-detail-block job-detail-decision" aria-label="匹配结论">
+    <div class="job-detail-decision-top"><h3>匹配结论</h3>${tag(conclusion, style)}</div>
+    <div class="job-decision-grid">
+      <section><h4>已匹配</h4>${list(positives, '原站资料未给出可比信息。')}</section>
+      <section><h4>待确认</h4>${list(checks, '没有明显冲突项。')}</section>
+    </div>
+    <p class="form-note">建议：${escape(advice)}</p>
+    ${job.description ? '' : '<p class="form-note">原站未提供职位描述，本次条件匹配只覆盖岗位名称、地点、经验和学历等已披露字段。</p>'}
+  </section>`;
+}
+
+function jobDetailEvidence(job, summary) {
+  const source = job.sourceName || job.acquisition?.name || '来源未注明';
+  const channel = job.batchImport ? '批量回传' : job.browserCapture ? '浏览器提取' : job.manual ? '手动录入' :
+    job.acquisition?.name && job.acquisition.name !== source ? job.acquisition.name : '来源同步';
+  const links = job.links?.length > 1 ? job.links.length + ' 个入口已合并为一条岗位' : '当前只有 1 个入口';
+  const aiItem = rankingRun?.items[job.id];
+  const requirements = job.match?.requirements ?? {};
+  const checks = [['岗位名称', job.title], ['公司名称', job.company], ['工作地点', job.location],
+    ['薪资', job.salary?.label || job.match?.salary], ['职位描述', job.description],
+    ['经验学历', requirements.experience || jobEducation(requirements)]];
+  const known = checks.filter(([, value]) => Boolean(value)).length;
+  const missing = checks.filter(([, value]) => !value).map(([label]) => label);
+  const rows = [
+    ['来源', source],
+    ['进入方式', channel],
+    ['岗位资料', known + ' / 6 项已明确' + (missing.length ? '（缺' + missing.join('、') + '）' : '')],
+    ['薪资', job.salary?.label || job.match?.salary || '原站未披露'],
+    ['首次记录', formatDate(job.firstSeen, true)],
+    ['来源核验', job.lastVerified ? formatDate(job.lastVerified, true) : '尚未核验'],
+    ['AI 评估', aiItem?.status === 'done' && aiItem.evaluatedAt ? formatDate(aiItem.evaluatedAt, true) :
+      aiItem?.status === 'local' ? '使用条件匹配' : '尚未评估'],
+    ['是否在招聘', job.active ? '当前可用' : job.closedAt ? '来源已确认关闭' : '岗位暂不可用'],
+    ['来源入口', links],
+  ].filter(([, value]) => value);
+  return `<section class="detail-section job-detail-block job-detail-evidence" aria-label="数据可信度">
+    <h3>数据与核验</h3>
+    <dl>${rows.map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>
+  </section>`;
 }
 
 async function openDetail(id) {
@@ -2284,74 +3345,84 @@ async function openDetail(id) {
   const history = id === trackId ? job.history : [...job.history, ...trackJob.history].sort((a, b) => b.at.localeCompare(a.at));
   const action = (label, url, kind, purpose) => anchor(label, url, kind, 'data-open="' + purpose + '" data-id="' + escape(id) + '"');
   const requirements = match.requirements || {};
-  const salary = jobSalaryText(job);
+  const hasSalary = Boolean(job.salary?.label || job.match?.salary);
+  const salary = hasSalary ? escape(jobSalaryText(job)) : '';
   const skills = jobSkillKeywords(job.description);
   const facts = [['工作地点', job.location], ['工作经验', requirements.experience], ['学历', jobEducation(requirements)],
     ['用工类型', job.type && types[job.type]], ['工作方式', workModes[job.workMode]],
     ['年龄', [requirements.ageText, requirements.ageHint].filter(Boolean).join(' · ')]];
   const factRows = facts.filter(([, value]) => value).map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join('');
+  const headline = job.company ? job.company + ' · ' + (job.title || '岗位名称待补充') : (job.title || '岗位名称待补充');
+  const sourceLabel = job.sourceName || job.acquisition?.name || '来源未注明';
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: state.zone }).format(new Date());
+  const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const inside = active && job.applyUrl && job.canApplyInApp;
   const primary = active && job.applyUrl ? (inside ? action('用内置窗口投递', job.applyUrl, 'primary', 'apply') :
     anchor('用系统浏览器投递', job.applyUrl, 'primary', 'data-open="apply" data-external="true" data-id="' + escape(id) + '"')) : action('查看原站', job.url, 'primary', 'view');
-  showDialog(job.title || '岗位名称待补充', `<div class="job-detail">
+  showDialog(headline, `<div class="job-detail">
     <section class="job-detail-hero" aria-label="岗位概览">
-    <div class="job-detail-hero-main"><p class="job-company">${escape(job.company || '公司待补充')}</p>
-      <p class="job-salary${salary === '薪资未提供' ? ' muted' : ''}">${escape(salary)}</p></div>
-    <div class="chips job-tags">${tag(job.batchImport ? job.sourceName + (job.reference ? ' · 批量回传，公开页已核对' : ' · 批量回传，待核对') :
-      job.browserCapture ? job.sourceName + ' · 浏览器导入' :
-      job.reference ? job.sourceName + ' · 公开页核对' : job.manual ? '手动录入 · 未自动核验' : job.sourceName)}${!active ? tag(job.closedAt ? '来源已确认关闭' : '岗位暂不可用', 'warning') : ''}
+    <div class="job-detail-hero-main"><span class="job-source-tag">来源 · ${escape(sourceLabel)}</span>
+      ${salary ? `<span class="job-salary">${salary}</span>` : ''}</div>
+    <div class="chips job-tags">${tag(job.batchImport ? job.reference ? '批量回传 · 公开页已核对' : '批量回传 · 待核对' :
+      job.browserCapture ? '浏览器导入' : job.manual ? '手动录入' : '来源同步', 'neutral')}${!active ? tag(job.closedAt ? '来源已确认关闭' : '岗位暂不可用', 'warning') : ''}
     ${job.stale ? tag('来源同步失败，待重新核验', 'warning') : ''}</div>
-    <p class="form-note">${job.postedAt ? '原站发布时间 ' + escape(formatDate(job.postedAt, true)) + ' · ' : ''}${job.lastVerified ? '最近核验 ' + escape(formatDate(job.lastVerified, true)) : '记录时间 ' + escape(formatDate(job.firstSeen, true))}</p>
-    <div class="actions job-detail-links">${primary}${active && job.applyUrl ? action('查看原站', job.url, 'secondary', 'view') : ''}
-      ${active && job.contactUrl && job.contactUrl !== job.applyUrl ? action('原站沟通', job.contactUrl, 'secondary', 'contact') : ''}
-      ${inside ? anchor('用系统浏览器投递', job.applyUrl, 'text', 'data-open="apply" data-external="true" data-id="' + escape(id) + '"') :
-        !active || !job.applyUrl ? anchor('用系统浏览器打开原站', job.url, 'text', 'data-open="view" data-external="true" data-id="' + escape(id) + '"') : ''}</div>
+    <p class="form-note">${job.postedAt ? '原站发布时间 ' + escape(formatDate(job.postedAt, true)) + ' · ' : ''}${job.lastVerified ? '来源核验 ' + escape(formatDate(job.lastVerified, true)) : '来源记录 ' + escape(formatDate(job.firstSeen, true))}${rankingRun?.items[id]?.evaluatedAt ? ' · AI 评估 ' + escape(formatDate(rankingRun.items[id].evaluatedAt, true)) : ''}</p>
+    <div class="actions job-detail-links">${primary}${btn('记录跟进', 'scroll-tracking', 'flag', 'secondary')}${active && job.applyUrl ? action('查看原站', job.url, 'secondary', 'view') : ''}
+      ${active && job.contactUrl && job.contactUrl !== job.applyUrl ? action('原站沟通', job.contactUrl, 'secondary', 'contact') : ''}</div>
     </section>
+    ${jobDecisionSummary(job, match)}
+    ${jobDetailEvidence(job, summary)}
     ${skills.length ? `<section class="detail-section job-detail-block job-detail-skills"><h3>核心技能</h3><p class="form-note">来自职位描述</p>
       <div class="chips job-skill-tags">${skills.map(skill => tag(skill, 'neutral job-skill-pill')).join('')}</div></section>` : ''}
     ${factRows ? `<section class="detail-section job-detail-block job-detail-facts"><h3>职位信息</h3><dl>${factRows}</dl></section>` : ''}
     <section class="detail-section job-detail-block"><h3>职位描述</h3><div class="detail-copy job-detail-jd">${jobDescriptionMarkup(job.description)}</div></section>
     <section class="detail-section job-detail-block"><h3>AI 深度分析</h3><div data-ranking-detail="${escape(id)}">${rankingDetail(id, match)}</div></section>
-    <details class="detail-section job-detail-block job-detail-local"><summary>本地匹配依据</summary>
+    <section class="detail-section job-detail-block job-detail-local"><h3>条件匹配依据</h3>
       ${match.dimensions.length ? '<div class="match-dimensions">' + match.dimensions.map((item) =>
         '<div><strong>' + escape(item.label) + '</strong>' + tag(item.status === 'match' ? item.score + '% 命中' : item.status === 'check' ? '待确认' : '不符',
           item.status === 'check' ? 'warning' : 'neutral') + '</div>').join('') + '</div>' : ''}
       ${reasons.length ? '<ul>' + reasons.map((reason) => '<li>' + escape(reason) + '</li>').join('') + '</ul>' : '<p class="muted">设置求职关键词和技能后可查看匹配说明。</p>'}
-      </details>
+      </section>
     ${job.benefits ? '<section class="detail-section job-detail-block"><h3>福利待遇</h3><div class="chips">' + job.benefits.split(' · ').filter(Boolean).map(item => tag(item,'neutral')).join('') + '</div></section>' : ''}
     ${summary?.links.length > 1 ? `<details class="detail-section job-detail-block"><summary>其他来源入口</summary><div class="actions">${summary.links.filter(link => link.url !== job.url)
       .map(link => anchor(escape(link.sourceName), link.url, 'secondary', 'data-open="view" data-id="' + escape(link.id) + '"')).join('')}</div></details>` : ''}
     <section class="detail-section job-detail-block job-detail-tracking"><h3>跟进记录</h3>
-      <form data-form="tracking"><div class="form-grid">
+      <form data-form="tracking" data-job-id="${escape(id)}"><div class="form-grid">
         ${field('当前状态', dropdown('status', stages, trackJob.track.status))}
-        ${field('下次跟进日期', input('nextFollowUp', trackJob.track.nextFollowUp, 'type="date"'))}
+        ${field('下次跟进日期', input('nextFollowUp', trackJob.track.nextFollowUp, `type="date" min="${today}"`))}
         ${field('备注', textArea('note', trackJob.track.note, 'maxlength="4000"'), '', true)}
       </div><div class="actions"><button class="button primary" type="submit">保存跟进</button></div></form>
-      <details class="spaced"><summary>新增沟通、投递或面试记录</summary>
-        <form data-form="tracking-event" class="spaced"><div class="form-grid">
+      <div class="job-followup-event spaced"><h4>新增沟通、投递或面试记录</h4>
+        <form data-form="tracking-event" data-job-id="${escape(id)}"><div class="form-grid">
           ${field('记录类别', dropdown('kind', { communication: '沟通', application: '投递', interview: '面试', other: '其他' }, 'communication'))}
-          ${field('渠道', input('channel', '', 'maxlength="120" placeholder="例如招聘网站、邮箱、电话"'))}
-          ${field('记录内容', textArea('detail', '', 'required maxlength="4000" placeholder="填写实际沟通内容、提交结果或下一步"'), '', true)}
+          ${field('沟通方式', input('channel', '', 'maxlength="120" placeholder="招聘网站、邮箱、电话或微信"'))}
+          ${field('沟通时间', input('at', nowLocal, `type="datetime-local" max="${nowLocal}"`))}
+          ${field('记录内容', textArea('detail', '', 'required maxlength="4000" placeholder="记录实际沟通内容、投递结果或下一步"'), '', true)}
         </div><div class="actions"><button type="submit" class="button secondary">添加记录</button></div></form>
-      </details>
+      </div>
       ${history.length ? '<ul class="timeline">' + history.map((entry) =>
         '<li><strong>' + escape(entry.action) + '</strong> · ' + escape(formatDate(entry.at, true)) +
         (entry.channel ? ' · ' + escape(entry.channel) : '') +
         (entry.detail ? '<p class="detail-copy">' + escape(entry.detail) + '</p>' : '') + '</li>').join('') + '</ul>' : ''}
     </section>
     <section class="detail-section job-detail-block job-detail-management"><h3>岗位管理</h3>
-      ${job.acquisition?.id==='web' ? `<details class="setup-disclosure spaced"><summary>补充岗位资料</summary>
-        <form data-form="job-details"><div class="form-grid">${input('id',job.id,'type="hidden"')}
-          ${field('岗位名称',input('title',job.title,'maxlength="300"'))}
-          ${field('公司名称',input('company',job.company,'maxlength="300"'))}
-          ${field('工作地点',input('location',job.location,'maxlength="300"'))}
-          ${field('原站薪资',input('salary',job.salary?.label,'maxlength="300"'))}
-          ${field('工作经验',input('experience',job.experience,'maxlength="300"'))}
-          ${field('学历要求',input('education',job.education,'maxlength="300"'))}
-          ${field('福利待遇（用 · 或换行分隔）',input('benefits',job.benefits,'maxlength="600"'))}
-          ${field('岗位描述',textArea('description',job.description,'maxlength="8000" rows="5"'),'',true)}
+      ${job.acquisition?.id === 'web' ? `<details class="setup-disclosure spaced"><summary>补充岗位资料</summary>
+        <p class="form-note">岗位名称为必填；其余按原站实际披露填写，留空会在「数据与核验」标出。保存后重新参与匹配。</p>
+        <form data-form="job-details"><div class="form-grid">${input('id', job.id, 'type="hidden"')}
+          ${field('岗位名称', input('title', job.title, 'maxlength="300" required'), '必填 · 参与岗位名称匹配')}
+          ${field('公司名称', input('company', job.company, 'maxlength="300"'), '来源必填 · 用于展示与企业排除')}
+          ${field('工作地点', input('location', job.location, 'maxlength="300"'), '参与城市与区县匹配')}
+          ${field('原站薪资', input('salary', job.salary?.label, 'maxlength="300" placeholder="原站未披露可留空"'), '选填 · 参与薪资比对')}
+          ${field('工作经验', input('experience', job.experience, 'maxlength="300" placeholder="例如 3–5 年"'), '选填 · 参与工作年限核对')}
+          ${field('学历要求', input('education', job.education, 'maxlength="300" placeholder="例如 本科"'), '选填 · 参与学历核对')}
+          ${field('用工类型', dropdown('type', types, job.type || ''), '选填')}
+          ${field('工作方式', dropdown('workMode', workModes, job.workMode || ''), '选填 · 仅远程筛选时生效')}
+          ${field('原站发布时间', input('postedAt', job.postedAt || '', 'type="date"'), '选填')}
+          ${field('福利待遇（用 · 分隔）', input('benefits', job.benefits, 'maxlength="600" placeholder="例如 五险一金 · 年终奖"'), '选填')}
+          ${field('岗位描述', textArea('description', job.description, 'maxlength="8000" rows="5" placeholder="粘贴原站公开描述，便于匹配技能与职责"'), '选填 · 影响技能匹配与 AI 评估', true)}
         </div><div class="actions"><button type="submit" class="button primary">保存岗位资料</button></div></form></details>` : ''}
-      <div class="actions job-detail-management-actions">${btn('永久删除岗位','delete-job','','danger','data-id="'+escape(job.id)+'"')}</div></section></div>`,'job',jobMatchBadge(rankingRun?.items[id], match.score));
+      <div class="actions job-detail-management-actions">${btn('永久删除岗位','delete-job','','danger','data-id="'+escape(job.id)+'"')}</div></section></div>`,'job',
+    jobMatchBadge(rankingRun?.items[id], match.score, match));
 }
 
 
@@ -2373,6 +3444,7 @@ function setView(value) {
   view = value;
   pageIndex = 1;
   refreshViewNavigation();
+  if (page === 'jobs') void saveBoardPreferences({ view: value });
   void loadJobs();
 }
 
@@ -2433,9 +3505,14 @@ document.addEventListener('click', (event) => {
   const link = event.target.closest('[data-open]');
   if (link) {
     if (desktop) event.preventDefault();
-    void api('open', 'POST', { id: link.dataset.id, action: link.dataset.open, url: link.href, external:link.dataset.external==='true' }).then(() => {
+    const labels = { apply: '打开原站投递入口', view: '打开原站岗位页', contact: '打开原站联系方式' };
+    const label = link.dataset.confirm || labels[link.dataset.open] || '打开原站';
+    const open = async () => {
+      await api('open', 'POST', { id: link.dataset.id, action: link.dataset.open, url: link.href, external: link.dataset.external === 'true' });
       if ($('#job-results')) void loadJobs();
-    }).catch((error) => notify(error.message, true));
+    };
+    if (link.dataset.confirm) confirmJobAction('确认' + label + '？', '将打开原站链接，投递信息请以招聘方页面为准。', '确认' + label, open);
+    else void open().catch((error) => notify(error.message, true));
     return;
   }
   const button = event.target.closest('[data-action]');
@@ -2447,25 +3524,20 @@ document.addEventListener('click', (event) => {
   void withButton(button, async () => {
     const { action, id } = button.dataset;
     if (action === 'desktop-browse') {
-      if (!state.lastBrowse) state = await api('state');
-      const last = state.lastBrowse && state.portals.some(item => item.id === state.lastBrowse) ? state.lastBrowse : '';
-      if (!last) location.hash = 'sources';
-      else try {
-        await api('browse', 'POST', { id: last });
-        notify('已打开 ' + (state.portals.find(item => item.id === last)?.name || '招聘网站') +
-          '。在原站浏览到合适岗位后，回到本页点「提取当前页岗位」。');
-      } catch (error) {
-        location.hash = 'sources';
-        notify(error.message + ' 已转到来源页，可手动选择其他网站。', true);
-      }
+      location.hash = 'sources';
+      notify('已切换到来源与账号，请选择招聘网站并确认登录状态。');
     }
+    if (action === 'smart-adapter') smartAdapterDialog();
+    if (action === 'source-smart-connect') await smartConnectSource(id);
     if (action === 'adapter-install') importAdapterDialog();
     if (action === 'adapter-template' && await api('adapter/template','POST')) notify('已下载来源规则模板。');
     if (action === 'adapter-preset') {
-      await api('adapter/preset', 'POST', {id});
-      state = await api('state');
-      if (page === 'sources') renderSources();
-      notify('来源已接入，可在列表中开始同步。');
+      const name = state.sourcePresets?.find(item => item.id === id)?.name || '该来源';
+      confirmJobAction('确认接入授权来源', `<p>确认接入「${escape(name)}」并允许本工作台自动读取岗位？</p>
+        <p class="form-note">接入后可在「定时任务」选择这个来源。</p>`, '确认接入', async () => {
+        await api('adapter/preset', 'POST', { id, confirmed: true });
+        await afterAdapterInstall('来源已接入，可在列表中开始同步。');
+      });
     }
     if (action === 'model-config') await modelConfigDialog();
     if (action === 'model-profile-activate') {
@@ -2584,7 +3656,6 @@ document.addEventListener('click', (event) => {
       if (action === 'adapter-revoke-confirm') notify('已撤销同步授权。');
     }
     if (action === 'export-xlsx') await api('export','POST');
-    if (action === 'desktop-capture') openClipReview(await desktop.capture());
     if (action === 'desktop-profile-summary') {
       currentDialogJob = null;
       showDialog('确认发送 AI 画像资料', `<p>本次会发送岗位意向、学历、工作年限、技能及职责摘录。请先移除职责中的敏感内容。简历原件、姓名字段、出生日期和联络方式留在本机。</p>
@@ -2630,7 +3701,15 @@ document.addEventListener('click', (event) => {
     }
     if (action === 'copy-job-search') {
       await navigator.clipboard.writeText(batchSearchInstruction());
-      notify('已复制查找指令。可粘贴到联网查找工具。');
+      notify('指令已复制，发给你的 AI 搜索助手；把返回结果粘贴到下方。');
+    }
+    if (action === 'batch-example') {
+      const field = $('[data-form="batch-import"] [name="text"]');
+      if (field) {
+        field.value = field.dataset.example ?? '';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.focus();
+      }
     }
     if (action === 'edit-employer') employerDialog((state.employers ?? []).find((item) => item.id === id));
     if (action === 'account-browse') { await api('browse','POST',{id}); state.lastBrowse = id; }
@@ -2640,22 +3719,85 @@ document.addEventListener('click', (event) => {
       $('[data-form="tracking"] [name="status"]',dialogBody)?.focus();
     }
     if (action === 'refresh') await refresh();
+    if (action === 'go-board') location.hash = 'jobs';
+    if (action === 'go-tracker') { pendingTrackerFocus = button.dataset.id || null; location.hash = 'tracker'; }
+    if (action === 'scroll-tracking') {
+      const section = $('.job-detail-tracking', dialogBody);
+      section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      $('[data-form="tracking"] [name="status"]', dialogBody)?.focus({ preventScroll: true });
+    }
+    if (action === 'detail-top' || action === 'detail-bottom') {
+      dialog.scrollTo({ top: action === 'detail-top' ? 0 : dialog.scrollHeight, behavior: 'smooth' });
+    }
+    if (action === 'locate-unsaved') focusFirstUnsavedField();
+    if (action === 'select-resume-lib') await switchToResume(id);
+    if (action === 'clear-all-resumes') clearAllResumes();
+    if (action === 'resume-lib-page-prev') { resumeLibraryPage = Math.max(1, resumeLibraryPage - 1); refreshResumeLibrary(); }
+    if (action === 'resume-lib-page-next') { resumeLibraryPage++; refreshResumeLibrary(); }
+    if (action === 'new-manual-resume') requestBlankManualResume();
+    if (action === 'save-manual-draft') await saveManualDraft();
+    if (action === 'toggle-resume-link') await toggleResumeLink(id);
+    if (action === 'preview-resume-lib') await previewResumeRecord(id);
+    if (action === 'create-schedule-from-resume') await createScheduleFromResume(id);
+    if (action === 'pin-resume') await pinResume(id);
+    if (action === 'move-resume-up') {
+      const ids = resumeLibrary.map((item) => item.id);
+      const index = ids.indexOf(id);
+      if (index > 0) { [ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]; await reorderResume(ids); }
+    }
+    if (action === 'move-resume-down') {
+      const ids = resumeLibrary.map((item) => item.id);
+      const index = ids.indexOf(id);
+      if (index >= 0 && index < ids.length - 1) { [ids[index], ids[index + 1]] = [ids[index + 1], ids[index]]; await reorderResume(ids); }
+    }
+    if (action === 'remove-resume-lib') removeResumeRecord(id);
     if (action === 'set-view') setView(button.dataset.view);
+    if (action === 'skip-setup') {
+      const proceed = () => {
+        jobTab = 'jobs';
+        boardSetupDismissed = true;
+        void saveBoardPreferences({ setupDismissed: true });
+        renderJobPage();
+        jumpTo($('#match-results'));
+      };
+      if (profileHasEdits()) confirmDiscardProfile(proceed, '放弃修改并浏览岗位');
+      else proceed();
+    }
+    if (action === 'quick-filter') {
+      const key = button.dataset.filter;
+      if (key === 'high-match') minimumScore = minimumScore === '75' ? '' : '75';
+      if (key === 'salary-fit') salaryFilter = salaryFilter === 'fit' ? '' : 'fit';
+      if (key === 'known-salary') salaryFilter = salaryFilter === 'known' ? '' : 'known';
+      if (key === 'recent') sort = sort === 'recent' ? 'match' : 'recent';
+      pageIndex = 1;
+      syncJobFilterControls();
+      if (key === 'recent') void saveBoardPreferences({ sort });
+      await loadJobs();
+    }
+    if (action === 'remove-filter') {
+      const key = button.dataset.filter;
+      if (key === 'query') query = '';
+      if (key === 'source') source = '';
+      if (key === 'stage') stage = '';
+      if (key === 'salary') salaryFilter = '';
+      if (key === 'minimum') minimumScore = '';
+      pageIndex = 1;
+      syncJobFilterControls();
+      await loadJobs();
+    }
     if (action === 'toggle-job-filters') {
       const filters = $('#job-extra-filters');
       if (filters) {
         jobFiltersOpen = filters.hidden;
         filters.hidden = !jobFiltersOpen;
         button.setAttribute('aria-expanded', String(jobFiltersOpen));
+        void saveBoardPreferences({ filtersOpen: jobFiltersOpen });
       }
     }
     if (action === 'clear-filters') {
       query=source=stage=salaryFilter=minimumScore='';
       pageIndex=1;
-      for(const id of ['job-search','job-source','job-stage','job-salary','job-minimum']) {
-        const control=$('#'+id);
-        if(control)control.value='';
-      }
+      syncJobFilterControls();
       $('#job-search')?.focus();
       await loadJobs();
     }
@@ -2665,24 +3807,29 @@ document.addEventListener('click', (event) => {
       await loadJobs();
       if (page === 'jobs') jumpTo($('[data-job-pagination="top"]:not([hidden])') || $('#job-viewport'));
     }
-    if (action === 'hide-job') {
-      const hidden = button.dataset.hidden === 'true';
-      await api('jobs/hidden', 'POST', { id, hidden });
-      await loadJobs();
-      notify(hidden ? '岗位已隐藏，可在「投递跟进 → 已隐藏」恢复。' : '岗位已恢复显示。');
-    }
-    if (action === 'delete-job' && await api('jobs/delete','POST',{id})) {
-      if (dialog.open) dialog.close();
-      await loadJobs();
-      notify('已永久删除本机岗位及跟进。');
+    if (action === 'delete-job') {
+      confirmJobAction('删除岗位？', '将删除本机岗位、收藏、投递记录和跟进历史；招聘网站上的原职位不受影响。', '删除岗位', async () => {
+        if (await api('jobs/delete', 'POST', { id })) {
+          if (dialog.open) dialog.close();
+          await loadJobs();
+          notify('岗位已删除。');
+        }
+      }, true);
     }
     if (action === 'save-job' || action === 'mark-applied') {
-      const { track } = await api('detail?' + new URLSearchParams({ id }));
-      await api('tracking', 'POST', { ...track, id, status: action === 'mark-applied' ? 'applied' : 'saved' });
-      await loadJobs();
-      notify(action === 'mark-applied' ? '已标记为已投递。' : '已收藏岗位。');
+      const applied = action === 'mark-applied';
+      confirmJobAction(applied ? '标记为已投递？' : '收藏岗位？',
+        applied ? '岗位会进入投递跟进并标记为已投递，可在岗位详情继续补充沟通记录。' : '岗位会进入投递跟进，方便稍后记录沟通和投递结果。',
+        applied ? '标记已投递' : '收藏', async () => {
+          const { track } = await api('detail?' + new URLSearchParams({ id }));
+          await api('tracking', 'POST', { ...track, id, status: applied ? 'applied' : 'saved' });
+          await loadJobs();
+          const message = applied ? '已标记为已投递。' : '已收藏岗位。';
+          showBoardNext(message + ' 下一步可记录沟通或面试安排。');
+          notify(message);
+        });
     }
-    if (action === 'manual-profile' || action === 'resume-profile') chooseMatchMode(action === 'manual-profile' ? 'manual' : 'resume');
+    if (action === 'manual-profile' || action === 'resume-profile') setJobTab(action === 'manual-profile' ? 'manual' : 'upload');
     if (action === 'complete-profile') focusMissingProfileField();
     if (action === 'jump-methods') {
       jumpTo($('[data-action="resume-profile"]'));
@@ -2705,7 +3852,7 @@ document.addEventListener('click', (event) => {
         form.elements.cities.value = city;
         updateCities(form);
         updateFieldReview(form.elements.cities);
-        dirtyProfileModes.add(editorMode);
+        dirtyProfileModes.add(editorMode || savedEditorMode());
         updateProfileProgress(form);
         jumpTo(form.elements.cities);
       }
@@ -2722,7 +3869,7 @@ document.addEventListener('click', (event) => {
       if (action === 'close-editor' && form && editorMode) editorDrafts[editorMode]=pendingProfile=readProfile(form);
       const changeProfile = () => {
         if (action === 'new-profile') pendingProfile = {
-          id: '', name: '我的求职方向', titles: [], cities: [], regions: [], excluded: [], skills: [],
+          id: '', name: '我的求职意向', titles: [], cities: [], regions: [], excluded: [], skills: [],
           workHistory: [], currency: state.profile.currency, period: state.profile.period, remote: 'any',
           minMatch: 55, showUncertain: true,
         };
@@ -2746,7 +3893,7 @@ document.addEventListener('click', (event) => {
       const work = pendingProfile.workHistory;
       if (action === 'add-work') work.push({ title: '', company: '', period: '', duties: [] });
       else work.splice(Number(button.dataset.index), 1);
-      dirtyProfileModes.add(editorMode);
+      dirtyProfileModes.add(editorMode || savedEditorMode());
       renderMatchEditor();
       if (action === 'add-work') {
         editWork($('[data-work-index="' + (work.length - 1) + '"]'), true);
@@ -2767,6 +3914,18 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('change', (event) => {
   const select = event.target;
+  if (select.matches('[data-page-size]')) {
+    pageSize = Math.min(20, Math.max(5, Number(select.value) || 10));
+    pageIndex = 1;
+    void loadJobs();
+    return;
+  }
+  if (select.matches('[data-resume-page-size]')) {
+    resumeLibraryPageSize = [10,15,20,25].includes(Number(select.value)) ? Number(select.value) : 10;
+    resumeLibraryPage = 1;
+    refreshResumeLibrary();
+    return;
+  }
   if (select.matches('[data-clip-all],[data-clip-field="keep"]')) updateClipSelection(select.form,select);
   if (select.id === 'city-choice' && select.value) {
     const cities = select.form.elements.cities;
@@ -2811,7 +3970,7 @@ document.addEventListener('change', (event) => {
     $('summary', section).textContent = section.dataset.city + ' · ' + (count ? '已选 ' + count + ' 个区县' : '不限区县');
   }
   if (select.name === 'resumeFile' && select.files.length) {
-    importResumeFile(select.form, select.files[0]);
+    void importResumeFiles(select.form, select.files);
   }
   if (select.closest('form[data-form=schedule]')) updateScheduleForm();
   if (select.id==='task-record-filter') { taskRecordScope=select.value; renderTaskRecords(); }
@@ -2843,11 +4002,23 @@ document.addEventListener('change', (event) => {
     if (select.id === 'job-salary') salaryFilter = select.value;
     if (select.id === 'job-minimum') minimumScore = select.value;
     pageIndex = 1;
+    if (select.id === 'job-sort' && page === 'jobs') void saveBoardPreferences({ sort });
     void loadJobs();
   }
+  if (select.id === 'resume-library-filter') {
+    resumeLibraryFilter = select.value;
+    refreshResumeLibrary();
+  }
   if (select.form?.id === 'profile-form') {
-    dirtyProfileModes.add(editorMode);
+    dirtyProfileModes.add(editorMode || savedEditorMode());
     updateProfileProgress(select.form);
+  }
+});
+addEventListener('input', event => {
+  const input = event.target;
+  if (input?.id === 'resume-library-search') {
+    resumeLibraryQuery = input.value;
+    refreshResumeLibrary();
   }
 });
 
@@ -2866,12 +4037,11 @@ document.addEventListener('drop', (event) => {
   const area=event.target.closest('#resume-drop, .resume-file');
   if (!area) return;
   area.classList.remove('dragging');
-  const file = event.dataTransfer.files[0];
-  if (!file) return;
+  const files = event.dataTransfer.files;
+  if (!files.length) return;
   event.preventDefault();
   if (busy || resumeReading) return;
-  if(event.dataTransfer.files.length!==1) {notify('每次可上传一份简历，请重新拖入一个文件。',true);return;}
-  importResumeFile($('#resume-form'), file);
+  void importResumeFiles($('#resume-form'), files);
 });
 
 document.addEventListener('toggle', (event) => {
@@ -2919,7 +4089,7 @@ document.addEventListener('input', (event) => {
       $('#resume-skills').innerHTML = skillList(originals.length ? originals : cleanTerms(target.form.elements.skills.value));
     }
     if (target.name) updateFieldReview(target);
-    dirtyProfileModes.add(editorMode);
+    dirtyProfileModes.add(editorMode || savedEditorMode());
     updateProfileProgress(target.form);
   }
   if (target.matches('textarea[data-autogrow]')) fitTextAreas(target.parentElement);
@@ -2971,11 +4141,19 @@ document.addEventListener('submit', (event) => {
         const saved = await api('model/profile-save','POST',{...modelFormValues(form), profileId: values.profileId || ''});
         state = await api('state');
         form.elements.key.value = '';
-        const dialogResult = await modelConfigDialog(saved.id);
-        if (event.submitter?.value==='test') await modelProfileTest(saved.id, dialogResult);
-        else notify(saved.activated ? '模型已保存并启用。' : '模型已保存。');
+        if (event.submitter?.value==='test') {
+          const dialogResult = await modelConfigDialog(saved.id);
+          await modelProfileTest(saved.id, dialogResult);
+        } else {
+          dialog.close();
+          notify(saved.activated ? '模型已保存并启用。' : '模型已保存。');
+        }
       } finally { form.inert = false; }
       if (page === 'models') renderModels();
+    }
+    if (form.dataset.form === 'smart-adapter') {
+      const rule = await api('adapter/smart', 'POST', values);
+      confirmAdapterInstall(rule, () => afterAdapterInstall('授权来源已智能接入。'));
     }
     if (form.dataset.form === 'desktop-adapter') {
       const file = values.file;
@@ -2984,11 +4162,7 @@ document.addEventListener('submit', (event) => {
       let rule;
       try { rule = JSON.parse(text.replace(/^\uFEFF/, '')); }
       catch { throw new Error('请提供有效的 JSON 配置。'); }
-      await api('adapter/install', 'POST', rule);
-      state = await api('state');
-      dialog.close();
-      renderSources();
-      notify('来源已导入。');
+      confirmAdapterInstall(rule, () => afterAdapterInstall('来源已导入。'));
     }
     if (form.dataset.form === 'desktop-article' || form.dataset.form === 'desktop-mini') {
       const { id, url, text, image, allowed, modelTarget } = values;
@@ -3010,7 +4184,7 @@ document.addEventListener('submit', (event) => {
       const result = await api('profile/summary', 'POST', { allowed: values.allowed === 'on', profile,modelTarget:values.modelTarget });
       if (!form.isConnected || !dialog.open || !profileForm.isConnected) return;
       pendingProfile = { ...profile, careerSummary: result.summary, skills: [...new Set([...profile.skills, ...result.skills])] };
-      dirtyProfileModes.add(editorMode);
+      dirtyProfileModes.add(editorMode || savedEditorMode());
       dialog.close();
       renderMatchEditor();
       notify('职业概况已整理。核对后点击保存。');
@@ -3051,13 +4225,43 @@ document.addEventListener('submit', (event) => {
       renderFinding(synchronize);
       try {
         const background = Object.hasOwn(state, 'syncProgress');
-        const response = await api(synchronize?'profile/search':'profile', 'POST', { ...profile, background, domestic: state.websiteSearch?.domestic === true }, background ? 10000 : undefined);
+        const manualResume = savedMode === 'manual' || activeResumeRecord()?.source === 'manual' || profile.source === 'manual';
+        let editingResumeId = activeResumeId;
+        if (manualResume && !editingResumeId) {
+          editingResumeId = 'manual-' + (globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2));
+          pendingResumeIds = [...new Set([...linkedResumeIds(), editingResumeId])].slice(0, 5);
+        }
+        if (editingResumeId) {
+          const record = resumeLibrary.find((item) => item.id === editingResumeId);
+          await api('resume/save', 'POST', { id: editingResumeId,
+            name: manualResume ? profile.name || record?.name || '未命名在线简历' : record?.name || '简历',
+            size: manualResume ? 0 : record?.size || 0,
+            sourceText: manualResume ? '' : profile.resumeSource ?? record?.sourceText ?? '',
+            source: manualResume ? 'manual' : 'upload', status: 'complete', parsed: { ...profile, source: manualResume ? 'manual' : 'upload', status: 'complete' } });
+        }
+        const response = await api(synchronize?'profile/search':'profile', 'POST', { ...profile, resumeIds: linkedResumeIds(), background, domestic: state.websiteSearch?.domestic === true }, background ? 10000 : undefined);
         pendingProfile = { ...profile, id: response.profile.id };
         state = await api('state', 'GET', undefined, 10000);
-        if (savedMode === 'resume' && resumeReplacement) {
+        pendingResumeIds = null;
+        syncResumeLibrary();
+        if (savedMode === 'resume' && !manualResume && (resumeReplacement || selectedResume)) {
           editorDrafts.resume = pendingProfile;
-          try { await saveResumeAttachment(response.profile.id); }
+          try { await saveResumeAttachment(editingResumeId || response.profile.id); }
           catch (error) { throw new Error('求职条件已保存，简历文件保存失败。请重试。' + error.message); }
+        } else if (editingResumeId && !manualResume) {
+          const record = resumeLibrary.find((item) => item.id === editingResumeId);
+          const bytes = await desktop.readResumeLink(editingResumeId).catch(() => null);
+          const upload = record && bytes ? { name: record.name, bytes } :
+            selectedResume ? { name: selectedResume.name, bytes: selectedResume.bytes } : null;
+          if (upload) {
+            const link = await desktop.saveResumeLink(editingResumeId, upload);
+            setSavedResume(link ? { ...link, profileId: editingResumeId, linked: true } : null);
+          }
+        }
+        if (editingResumeId) {
+          activeResumeId = editingResumeId;
+          editorMode = manualResume ? 'manual' : 'resume';
+          showResumeIntake = false;
         }
         connectRanking();
         pendingProfile = null;
@@ -3070,12 +4274,14 @@ document.addEventListener('submit', (event) => {
         websiteSearchVersion++;
         websiteResults = null;
         websitePending = false;
-        editorMode = null;
+        editorMode = editingResumeId ? (manualResume ? 'manual' : 'resume') : null;
         if (savedMode === 'resume') {
           resumePreview = null;
           resumePaste = '';
         }
         watchSync();
+        const savedCallback = afterProfileSaved;
+        afterProfileSaved = null;
         if (page === 'jobs') {
           view = matchView();
           query = source = stage = '';
@@ -3084,6 +4290,7 @@ document.addEventListener('submit', (event) => {
           renderJobPage();
           jumpTo($('#match-results'));
         }
+        if (savedCallback) savedCallback();
         if (state.collection) watchCollection();
         else void searchWebsites();
       } catch (error) {
@@ -3100,7 +4307,7 @@ document.addEventListener('submit', (event) => {
       }
     }
 
-    if (form.dataset.form === 'resume') await parseAndFill(form, values);
+    if (form.dataset.form === 'resume' || form.dataset.form === 'resume-paste') await parseAndFill(form, values);
 
     if (form.dataset.form === 'employer') {
       await api('employers', 'POST', values);
@@ -3142,19 +4349,21 @@ document.addEventListener('submit', (event) => {
     }
     if (form.dataset.form === 'tracking-event') {
       const selected = currentDialogJob;
-      if (!selected) return;
-      await api('tracking/event', 'POST', { ...values, id: selected.trackId });
+      const targetId = selected?.trackId || form.dataset.jobId;
+      if (!targetId) return;
+      await api('tracking/event', 'POST', { ...values, id: targetId });
       if ($('#job-results')) await loadJobs();
-      if (dialog.open && currentDialogJob === selected) await openDetail(selected.id);
+      if (dialog.open && selected && currentDialogJob === selected) await openDetail(selected.id);
       notify('记录已添加。');
     }
     if (form.dataset.form === 'tracking') {
       const selected = currentDialogJob;
-      if (!selected) return;
-      const scroll=dialog.scrollTop;
-      await api('tracking', 'POST', { ...values, id: selected.trackId });
+      const targetId = selected?.trackId || form.dataset.jobId;
+      if (!targetId) return;
+      const scroll = dialog.scrollTop;
+      await api('tracking', 'POST', { ...values, id: targetId });
       if ($('#job-results')) await loadJobs();
-      if (dialog.open && currentDialogJob === selected) {await openDetail(selected.id);dialog.scrollTop=scroll;}
+      if (dialog.open && selected && currentDialogJob === selected) { await openDetail(selected.id); dialog.scrollTop = scroll; }
       notify('跟进已保存。');
     }
     if (form.dataset.form === 'schedule') {
@@ -3231,11 +4440,6 @@ addEventListener('hashchange', () => {
   }
   changePage();
 });
-addEventListener('beforeunload', event => {
-  if (!profileHasEdits() && !searching) return;
-  event.preventDefault();
-  event.returnValue = '';
-});
 
 function openLegacyProfileLink() {
   if (location.hash !== '#profile') return;
@@ -3248,10 +4452,18 @@ try {
   if (!desktop) throw new Error('请双击 start-desktop.cmd 启动桌面版。');
   state = await api('state');
   if (state.workflowVersion !== 3) throw new Error('请退出工作台后重新启动桌面版。');
-  await restoreSavedResume(state.profile.id);
+  const dedupe = await api('resume/dedupe', 'POST', {});
+  if (dedupe.removedIds?.length) {
+    resumeLibrary = dedupe.resumes;
+    for (const id of dedupe.removedIds) await desktop.saveResumeLink(id, { bytes: null }).catch(() => null);
+    state = await api('state');
+    notify(`已清理 ${dedupe.removedIds.length} 份重复简历。`);
+  }
+  await restoreSavedResume(state.profile.resumeIds?.[0] ?? state.profile.id);
   openLegacyProfileLink();
-  view = page === 'tracker' ? 'tracked' : matchView();
-  sort = page==='tracker' ? 'followup' : state.funnel?.configured ? 'ai' : 'match';
+  syncResumeLibrary();
+  applyBoardPreferences(state.boardPreferences);
+  if (page === 'tracker') { view = 'tracked'; sort = 'followup'; }
   const clock=$('#local-date');
   const clockFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:state.zone,month:'long',day:'numeric',weekday:'short',
     hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});

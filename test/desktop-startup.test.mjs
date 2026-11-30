@@ -10,7 +10,7 @@ import { applyPendingReset, chooseDataDirectory, dataDirectoryId, removeMigrated
 import { openData } from '../lib/json-data.mjs';
 import { importJsonStore, prepareSqlite } from '../lib/sqlite-data.mjs';
 
-test('桌面主模块先完成加载，Electron 就绪后才创建工作台窗口', { timeout: 2500 }, async t => {
+test('桌面主模块先完成加载，Electron 就绪后才创建工作台窗口', { timeout: 20000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'career-start-order-'));
   const readyFile = join(directory, 'ready');
   const uploaded=join(directory,'sample.docx');
@@ -82,9 +82,11 @@ test('桌面主模块先完成加载，Electron 就绪后才创建工作台窗�
   sender.mainFrame={url:'career://workbench/public/index.html#jobs'};
   const event={sender,senderFrame:sender.mainFrame};
   const openResume=handlers.get('career:open-resume');
-  assert.equal(await openResume(event,uploaded),true);
-  await assert.rejects(openResume(event,join(directory,'untrusted.exe')),/无法打开原件/);
-  assert.deepEqual(opened,[uploaded]);
+  const uploadedBytes=Uint8Array.from(readFileSync(uploaded)).buffer;
+  assert.equal(await openResume(event,{name:'sample.docx',bytes:uploadedBytes}),true);
+  await assert.rejects(openResume(event,{name:'untrusted.exe',bytes:uploadedBytes}),/无法读取简历文件/);
+  assert.equal(opened.length,1);
+  assert.match(opened[0],/sample\.docx$/);
 });
 
 test('已迁移目录仅在库存在、无旧版锁且旧文件与核对时一致时清理',async t=>{

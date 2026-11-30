@@ -28,7 +28,8 @@ test('迁移已有计划，保留方向和来源且拦截空画像、过期授�
   assert.equal(scheduleRuns[0].trigger,'manual');
   assert.equal(directions.find(item=>item.id===blank).eligible,false);
   const fields={id:legacy.id,name:'早间数据岗',mode:'off',sourceIds:[rule.id],profileId:direction.id};
-  assert.throws(()=>schedules.save({...fields,profileId:blank}),/保存有条件/);
+  assert.throws(()=>schedules.save({...fields,profileId:blank}),/有效求职意向/);
+  assert.throws(()=>schedules.save({...fields,sourceIds:[],paused:true}),/同步来源/);
   assert.throws(()=>schedules.save({...fields,sourceIds:['revoked']}),/失去授权/);
   assert.throws(()=>schedules.save({...fields,mode:'window',start:'22:00',end:'02:00'}),/同一天/);
   assert.equal(schedules.save(fields).id,'legacy');
@@ -68,6 +69,22 @@ test('固定计划按北京时间各触发一次，重复方向跳过，不同�
   assert.equal(schedules.snapshot().schedules.find(item=>item.id===another.id).nextAt,null);
   schedules.setPaused(another.id,false);
   assert.equal(schedules.snapshot().schedules.find(item=>item.id===another.id).nextAt,'2026-11-28T02:00:00.000Z');
+});
+
+test('定时任务汇总简历解析出的意向，并支持一份计划选择多个意向',t=>{
+  const {store,schedules,scheduler}=fixture(t);
+  store.putSetting('resumeLibrary',[
+    {id:'resume-a',name:'数据简历.docx',parsed:{name:'数据方向',titles:['数据分析师'],cities:['上海'],matchBasis:'manual'}},
+    {id:'resume-b',name:'产品简历.docx',parsed:{name:'产品方向',titles:['产品经理'],cities:['西安'],matchBasis:'manual'}},
+  ]);
+  const duplicate=store.updateProfile({name:'重复数据方向',titles:['数据分析师'],cities:['上海'],matchBasis:'manual'});
+  const {directions}=schedules.snapshot();
+  assert.deepEqual(directions.filter(item=>item.id==='resume-a' || item.id==='resume-b').map(item=>item.name),['数据方向','产品方向']);
+  assert.equal(directions.some(item=>item.id===duplicate.id),false);
+  const plan=schedules.save({name:'双意向计划',mode:'fixed',start:'10:00',profileIds:[duplicate.id,'resume-b'],sourceIds:[rule.id]});
+  assert.deepEqual(plan.profileIds,['resume-a','resume-b']);
+  assert.deepEqual(schedules.run(plan.id).started,[rule.name]);
+  assert.deepEqual(scheduler.list().map(item=>item.profileId).sort(),['resume-a','resume-b']);
 });
 
 test('时段内补上触发，同一天错过固定分钟会记下原因，撤回授权后跳过相应来源',t=>{
