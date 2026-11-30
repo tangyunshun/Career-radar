@@ -426,7 +426,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
         for(const item of store.getProfiles().filter(profile=>(profile.resumeIds ?? []).includes(id))){
           store.updateProfile({...item,resumeIds:(item.resumeIds ?? []).filter(value=>value!==id)});
         }
-        if(!items.length)for(const item of store.getProfiles())store.updateProfile(clearResumeParsed(item));
+        if(!items.length)for(const item of store.getProfiles())store.updateProfile({...item,resumeIds:[],resumeSource:''});
         store.selectProfile(activeId);
         return items;
       }

@@ -201,12 +201,13 @@ test('清空简历资料库时同步清除解析文本、完成度依据与方�
   const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
   t.after(()=>service.close());
   await service.request('resume/save',{id:'r1',name:'简历1',size:1,parsed:{titles:['岗位1']}});
-  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r1'],resumeSource:'简历原文'});
+  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r1'],resumeSource:'简历原文',workHistory:[{company:'保留公司',title:'分析师',duties:['报表']}]});
   assert.equal((await service.request('state')).profile.resumeSource,'简历原文');
   assert.deepEqual(await service.request('resume/remove',{id:'r1'}),[]);
   const afterRemove=(await service.request('state')).profile;
   assert.deepEqual(afterRemove.resumeIds,[]);
   assert.equal(afterRemove.resumeSource,'');
+  assert.equal(afterRemove.workHistory[0]?.company,'保留公司');
   await service.request('resume/save',{id:'r2',name:'简历2',size:2,parsed:{titles:['岗位2']}});
   await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r2'],resumeSource:'另一份原文'});
   assert.deepEqual(await service.request('resume/clear',{}),[]);

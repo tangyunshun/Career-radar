@@ -87,6 +87,19 @@ test('定时任务汇总简历解析出的意向，并支持一份计划选择�
   assert.deepEqual(scheduler.list().map(item=>item.profileId).sort(),['resume-a','resume-b']);
 });
 
+test('已命名的求职方案关联上传简历时，定时任务优先保留方案自身标识与名称',t=>{
+  const {store,schedules}=fixture(t);
+  const saved=store.updateProfile({name:'上海数据方向',titles:['数据分析师'],cities:['上海'],resumeIds:['resume-owned'],matchBasis:'resume'});
+  store.putSetting('resumeLibrary',[
+    {id:'resume-owned',name:'简历.html',parsed:{id:saved.id,name:'我的求职方向',titles:['数据分析师'],cities:['上海'],matchBasis:'resume'}},
+  ]);
+  const {directions}=schedules.snapshot();
+  const hit=directions.find(item=>item.id===saved.id);
+  assert.ok(hit);
+  assert.equal(hit.name,'上海数据方向');
+  assert.equal(directions.some(item=>item.id==='resume-owned'),false);
+});
+
 test('时段内补上触发，同一天错过固定分钟会记下原因，撤回授权后跳过相应来源',t=>{
   const {schedules,scheduler,profile,allow,at}=fixture(t);
   const direction=profile('上海数据方向','分析师','上海');
