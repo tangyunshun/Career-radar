@@ -596,7 +596,8 @@ try {
   });
   await run('手动资料首次展开、缺项定位、草稿保护和窗口关闭',async()=>{
     for (const item of await ipc('resumes')) await ipc('resume/remove',{id:item.id});
-    const manual=(await ipc('profile',{name:'手动资料回归',titles:['数据分析师'],matchBasis:'manual'})).profile;
+    await ipc('resume/save',{id:'manual-qa',name:'手动资料回归',source:'manual',status:'draft',parsed:{name:'手动资料回归',titles:['数据分析师'],matchBasis:'manual'}});
+    const manual=(await ipc('profile',{name:'手动资料回归',titles:['数据分析师'],matchBasis:'manual',resumeIds:['manual-qa']})).profile;
     await ipc('profile/select',{id:manual.id});
     await win.webContents.loadURL('career://workbench/public/index.html');
     await until(()=>js(()=>document.querySelector('#profile-panel')?.open===false),'冷启动收起已保存方向');
@@ -728,10 +729,18 @@ try {
     await until(()=>js(()=>document.querySelector('#selected-resume').hidden),'移除后简历卡片消失');
     assert.equal(await js(()=>!!document.querySelector('#board-overview .board-stat')?.textContent.includes('待设置')),true,'最后一份简历移除后概览卡回到待设置');
     assert.deepEqual(readFileSync(original),originalBytes);
+    const reopenEmpty=async()=>{
+      await win.webContents.loadURL('career://workbench/public/index.html');
+      await until(()=>js(()=>!!document.querySelector('#profile-panel')),'重开无简历工作台');
+      await press('[data-action=resume-profile]');
+      await until(()=>js(()=>document.querySelector('#selected-resume')?.hidden && !document.querySelector('#profile-form') && !document.querySelector('#resume-drop')?.hidden),'无简历时回退纯净上传区且不残留资料表单');
+    };
     const stripped=(await ipc('state')).profile;
     assert.equal(stripped.resumeSource,'');
-    assert.ok(stripped.workHistory.some(entry=>entry.company.includes('示例科技有限公司')));
-    await reopen();
+    assert.deepEqual(stripped.workHistory,[]);
+    assert.deepEqual(stripped.titles,[]);
+    assert.deepEqual((await ipc('tasks')).directions,[]);
+    await reopenEmpty();
     assert.deepEqual(await actions(),[]);
 
     await ipc('profile',{id:profile.id,resumeSource:legacyText});
@@ -740,10 +749,10 @@ try {
     await removeFromLibrary();
     await press('[data-action=confirm-resume-removal]');
     await until(()=>js(()=>document.querySelector('#selected-resume').hidden),'仅有文字的旧简历也可移除');
-    await reopen();
+    await reopenEmpty();
     assert.deepEqual(await actions(),[]);
     assert.equal((await ipc('state')).profile.resumeSource,'');
-    return '原文件名及 DOCX 格式、系统应用打开相同字节、原文件移动后仍可打开副本、移除保留已填资料';
+    return '原文件名及 DOCX 格式、系统应用打开相同字节、原文件移动后仍可打开副本、移除全部简历同步清空意向';
   });
 } catch(e) {
   state.push({name:'启动',ok:false,message:e.message});

@@ -3,6 +3,10 @@
     "id": "boss",
     "name": "BOSS 直聘",
     "url": "https://www.zhipin.com/zhaopin/",
+    "search": {
+      "url": "https://www.zhipin.com/web/geek/job",
+      "title": "query"
+    },
     "domains": [
       "zhipin.com",
       "bosszhipin.com"
@@ -35,6 +39,11 @@
     "name": "拉勾",
     "titleAliases": ["拉勾招聘", "拉勾网"],
     "url": "https://www.lagou.com/",
+    "search": {
+      "url": "https://www.lagou.com/wn/jobs",
+      "title": "kd",
+      "city": "city"
+    },
     "domains": [
       "lagou.com"
     ],
@@ -57,6 +66,10 @@
     "id": "51job",
     "name": "前程无忧",
     "url": "https://we.51job.com/",
+    "search": {
+      "url": "https://we.51job.com/pc/search",
+      "title": "keyword"
+    },
     "domains": [
       "51job.com"
     ],
@@ -81,6 +94,10 @@
     "id": "zhaopin",
     "name": "智联招聘",
     "url": "https://www.zhaopin.com/",
+    "search": {
+      "url": "https://sou.zhaopin.com/",
+      "title": "kw"
+    },
     "domains": [
       "zhaopin.com"
     ],
@@ -107,6 +124,10 @@
     "id": "jobonline",
     "name": "就业在线",
     "url": "https://www.jobonline.cn/",
+    "search": {
+      "url": "https://www.jobonline.cn/position",
+      "title": "positionName"
+    },
     "domains": [
       "jobonline.cn"
     ],
@@ -128,6 +149,10 @@
     "id": "xian-public",
     "name": "西安公共招聘网",
     "url": "https://cnxajob.xars12333.cn/",
+    "search": {
+      "url": "https://cnxajob.xars12333.cn/",
+      "title": "keyword"
+    },
     "domains": [
       "cnxajob.xars12333.cn"
     ],
@@ -149,6 +174,10 @@
     "id": "xian-talent",
     "name": "西安人才网",
     "url": "https://www.xianrcw.com/",
+    "search": {
+      "url": "https://www.xianrcw.com/jobs/",
+      "title": "key"
+    },
     "domains": [
       "xianrcw.com"
     ],

@@ -1,6 +1,6 @@
-# 职途职达 (Career-radar) 项目交接文档 V3.5
+# 职途职达 (Career-radar) 项目交接文档 V3.7
 
-> V3.5（2026-11-30）完成全站业务流、交互流转与视觉配色系统审计与升级：升级森系翡翠×清透云白设计体系，修复 `.method-tabs` 与 `.button.danger` 样式冲突及 `icons.trash` 缺失；新增岗位详情页**核心技能双向比对与缺失技能标红高亮**；重构简历批量上传状态机（新增 `parsing` 态防提前关闭竞态、多文件一键全部解析、关窗防锁死、旧纯文字简历预览/移除闭环）；修复定时任务已命名求职方案去重优先级与 AI 模型页日限额进度展示。`npm test` **103/103** 与离线桌面 QA（`workbench` 7 场景 + `browser` + `restart`）全部通过。V3.4 及更早记录见「七、修复与变更记录」。
+> V3.7（2026-12-01）基于全站五个工作台页面的实机运行与逐屏审计，完成**「投递跟进 / 来源与账号 / 定时任务 / AI 模型 / 岗位匹配」全站五页面零大片留白重构与业务数据流闭环升级**：（1）全局解除 `.source-workspace / .schedule-workspace / .sources-workspace` 旧版窄宽限制、补齐 `100dvh` 视口底色延展并移除 `<main>` 编程聚焦绿线，实现全站与顶栏右侧操作区 100% 满宽对齐；（2）`投递跟进` 新增三卡漏斗总览（跟进池总览/推进中流程/到期预警）、`已隐藏` 归档视图、6 枚阶段快捷胶囊以及带薪资、跟进备注摘要与原站直达入口的增强行；（3）`来源与账号` 顶栏补齐「智能接入网站 / 导入规则」直达入口，新增实时渠道统计胶囊条与已授权后「配置定时同步」闭环跳转，底部重构为「公众号招聘文章 | 小程序招聘分享 | 批量导入岗位」三列等高卡片阵列并同步最新模型激活态；（4）`定时任务` 根治左栏 550px 大片空白，重构为左栏「我的计划 + 运行记录」上下堆叠与右栏紧凑双列编辑台底部齐平，修复再次进入页面未自动选中首份计划及 `<a href="#profile">` 跳回未展开编辑区两处流转缺陷；（5）`AI 模型` 修复激活模型后连接与授权卡片状态不同步缺陷，升级为顶部双栏「当前连接与额度 | 隐私边界与评估授权」+ 底部多模型双列矩阵与引导式空态。`npm test` **104/104** 与桌面端离线 QA（`workbench` 7 场景 + `browser` + `restart`）全部通过。历史记录见「七、修复与变更记录」。
 
 ## 一、 项目概述
 本项目是一个基于 Electron 的独立桌面端求职辅助工具（主入口 `desktop/main.mjs`，纯 ESM）。用户上传简历或手动填写求职意向，系统通过端侧 RPA（内置浏览器手动提取 + 授权来源定时同步）抓取多平台岗位，经本地粗排与大模型精排后，在前端看板展示并支持投递跟进全流程。
@@ -71,7 +71,7 @@
 - Excel 导出（投递跟进）已含“福利待遇”列。
 
 ## 四、 测试基线
-- `npm test`：**103/103**（含架构红线守卫、并行执行专项测试、工作台偏好持久化、简历资料库上限与关联解除、定时任务已命名方案优先级）。
+- `npm test`：**104/104**（含架构红线守卫、并行执行专项测试、工作台偏好持久化、简历资料库上限与关联解除、真实多格式简历解析与 PDF 断行合并、类别行 CSV 导入、定时任务已命名方案优先级）。
 - `node qa/run.mjs`（及 `verify:desktop`）：`workbench` 7 场景 / `browser` / `restart` 阶段全部通过（等待阈值已放宽：PDF 预览 30s、保存并测试 25s、到期岗位 25s——适配慢机器）。
 - domestic-sites 阶段随真实站点波动：前程无忧/西安人才网/智联稳定可提取；BOSS 对匿名窗口始终出验证页（需本人登录态实测）；拉勾校园站/就业在线/西安公共招聘网无公开可解析列表属正常。
 - 若 QA 出现大范围等待类超时（多场景同时），先重启电脑再复验——本机渲染层在长时间高压后会劣化（实测 PDF 渲染 505ms→22s、CPU 极低=合成层阻塞）。
@@ -98,6 +98,50 @@
 | `CAREER_RADAR_USER_DATA` | 项目 `data/workbench` | 数据目录覆盖（QA 隔离用） |
 
 ## 七、 修复与变更记录
+### V3.9（智能接入网站与规则包导入备份一体化中心重构）
+1. **根治智能接入在真实招聘站提取失效的底层缺陷**（`lib/adapter.mjs`、`desktop/workbench.mjs`）：
+   - 修复原 `adapter/smart` 将测试夹具 `adapterTemplate.dom`（`[data-opening]`、`a[data-detail]`）与狭隘路径正则 `^/openings/[^/]+$` 注入新建来源导致 `universalCards()` 永远无法触发、粘贴详情页链接必败的底层缺陷；升级为通用语义选择器 `smartDefaultDom`、多路径兼容详情页正则 `smartDefaultDetailPattern`，并在 `readPage()` 中为自定义选择器命中 0 元素时自动回退通用卡片与链接识别；
+   - `adapter/smart` 新增无协议域名自动补全 `https://`、从浏览器粘贴的搜索页 URL 自动反向提取查询参数映射（`keyword`/`kw`/`q`/`query` 与 `city`/`location`/`area`），并支持切换「授权自动同步」与「仅加入列表手动浏览提取（`browse`）」两种接入用途。
+2. **「智能接入网站」与「导入授权规则」合并升级为双页签零门槛接入中心**（`desktop/workbench.mjs`、`public/app.js`、`public/styles.css`）：
+   - **页签一（智能接入网站 · 零代码）**：顶部新增「快速开启内置招聘网定时同步」一键授权面板（解决在「定时任务」点击接入却无法选择内置 7 大渠道的断层；有简历自动带入意向，无简历支持内联填写关键词一键授权）；下部提供实时网址识别条（输入网址即时回显站点域名与自动捕获的搜索参数），低频项收纳至折叠抽屉，一屏完整展示无双层滚动条；
+   - **页签二（规则包导入与备份）**：彻底移除面向开发者的晦涩英文 JSON 字段说明与丑陋原生文件框，升级为「虚线拖拽上传 `.json` 规则包 | 一键复制 AI 配规则指令 + 下载模板」对称双卡 + 多格式粘贴区（新增 `adapter/preview` 支持单条/多条 JSON、中文键名、AI 对话包裹代码块，甚至误粘纯网址时自动转为规则，并精准拦截 `example.org` 占位符给出中文提示）+ 可视化规则核对卡片；
+   - **完整导出备份与移除管理闭环**：新增 `adapter/custom-list`、`adapter/export`（单条或全量导出 `.json` 规则包）、`adapter/remove`（安全移除自定义外部网站并自动终止在途任务，保护内置渠道不被误删），并在「来源与账号」自定义网站行与弹窗内同步提供「导出规则 / 移除」入口。
+3. **测试与桌面端回归**：新增智能网址反向参数识别、仅浏览模式、网址转规则预览、AI 代码块规则导入、规则导出与安全移除单元测试，`npm test` **107/107** 全部通过；桌面端离线全套回归 `node qa/run.mjs`（`workbench` 7 大场景 + `browser` + `restart`）全部通过（Exit Code 0）。
+
+### V3.8（跨站直达搜岗工作台与零门槛多格式批量导入重构）
+1. **无简历零求职意向数据门禁完备化**（`desktop/workbench.mjs`、`public/app.js`、`qa/workbench.mjs`）：彻底根治系统无任何简历时仍残留幽灵求职意向（如 `产品经理、解决方案产品经理、西安`）的缺陷；启动时自动净化旧库残留，清空或移除最后一份简历时全量重置 `profiles` 意向字段，并对 `state()`、`tasks.directions`、`websiteSearch`、`portal-links`、`adapter/smart` 与前端 `hasSystemResume()` 实施双向门禁；为 `profileReady`、`hasResume`、`profileMissing`、`intentReview` 补齐空数组安全链保护。
+2. **「在线查询国内招聘网站」升级为「按求职意向跨站搜岗」直通车**（`config/platforms.json`、`lib/portal-search.mjs`、`desktop/workbench.mjs`、`public/app.js`、`public/styles.css`）：
+   - 为 `config/platforms.json` 全部 7 个招聘网站补齐真实搜索入口 `search`（`url` / `title` / `city` 参数映射），彻底剔除误混入的纯导入渠道（公众号文章、小程序分享）；
+   - 将原国内不可达的 `search.brave.com` 公开检索回退切换为国内直连可达的 `cn.bing.com` `site:` 检索，并新增 `portal-links` IPC 与 `buildDirectSearchUrl()`；
+   - 前端升级为通栏「按求职意向跨站搜岗」面板：提供「岗位关键词 + 目标城市」实时输入栏（有简历时自动带入求职意向并支持一键同步，无简历时严格留空绝不污染），每个渠道提供主按钮「内置窗口搜岗」（复用登录态直接打开该站搜索结果页，看中职位一键「提取当前页岗位」入库）与次按钮「公开检索」。
+3. **面向非技术用户的零门槛多格式「批量导入岗位」工作台重构**（`lib/job-import.mjs`、`lib/resume.mjs`、`lib/store.mjs`、`desktop/workbench.mjs`、`public/app.js`、`public/styles.css`）：
+   - **数据解析层**：重写 `readJobBatch()` 并导出 `extractSheetRows()`，原生支持 `.xlsx` / `.csv` / `.tsv` 乱序中英文表头自动映射、Excel/WPS/在线表格框选复制粘贴、`岗位：/公司：/地点：/链接：` 微信/笔记键值文本块、Markdown 管道表格及带聊天上下文包裹的 AI JSON 代码块（中英文字段通用）；同时兼容已配置招聘站详情页与企业官方招聘详情页 `https://` 链接（精准拦截裸首页并给出逐行中文原因）；
+   - **业务流转层**：修复原「填入示例」双重 `JSON.stringify` 与 `example.com` 必败缺陷；`jobs/import` 与新增 `jobs/import-file` 统一写入 `acquisition: { id: 'batch-import', name: '批量导入' }` 并触发 `onIngest()` + `showImportedJobs()`，彻底解决导入成功后岗位看板「全部导入 / 通过初筛」显示 0 条的数据断流问题；新增 `jobs/import-template` 一键导出《职途职达岗位批量导入模板.xlsx》；
+   - **交互界面层**：升级为宽幅工作台弹窗（顶部「上传 Excel/CSV 表格 + 下载模板 | 让 AI 联网搜集岗位 + 复制找岗指令」对称双卡 + 中部零门槛多格式粘贴区 + 底部带「可新增 / 已存在 / 待修正」统计胶囊、全选与按行勾选框、匹配度徽章的可视化预览表格），并解除主按钮前置死锁，支持一键直导看板。
+4. **测试与桌面端回归**：新增跨站直达搜岗与多格式批量导入单元测试，`npm test` **106/106** 全部通过；桌面端离线全套回归 `node qa/run.mjs`（`workbench` 7 大场景 + `browser` 真实窗口采集验证恢复 + `restart` 会话隔离与落盘）全部通过（Exit Code 0）。
+
+### V3.7（全站五页面零大片留白重构与跨页业务数据流闭环升级）
+1. **全局视口与满宽对齐统一**（`public/styles.css`、`public/app.js`）：解除 `.source-workspace`（原 1080px）、`.schedule-workspace`（原 1180px）、`.sources-workspace`（原 1200px）的局部宽度上限，使五个页面主体卡片与页头右上角主操作按钮完全对齐；为 `html, body, .workspace` 补齐 `min-height: 100dvh; background: var(--paper)` 消除短页面底部断层；增加 `main:focus { outline: none }` 消除切页聚焦 `<main>` 时底部横穿的 2px 绿线；`.empty` 操作区统一采用横向居中排列，收紧 `岗位匹配` 看板空态高度以完整容纳于首屏，并在空白手动填写态自动隐藏空资料库横条与重复说明文案。
+2. **投递跟进工作台升级**（`lib/store.mjs`、`public/app.js`、`public/styles.css`）：后端 `totals` 新增 `progressing`（已联系/已投递/面试中）、`interviewing`、`saved` 实时统计；前端新增 `#tracker-overview` 三卡漏斗总览（到期岗位自动切换琥珀色高亮预警）、`listViews.tracker` 补齐 `已隐藏` 视图方便恢复归档岗位、新增 `[data-action="tracker-stage"]` 六阶段快捷筛选胶囊并与下拉框双向联动；跟进行补齐薪资、最新备注单行摘要、到期左侧高亮色条与原站直达入口；空态提供「去岗位看板挑选 + 录入岗位」双主次引导。
+3. **来源与账号闭环重构**（`public/app.js`、`public/styles.css`）：页头补齐「智能接入网站」与「导入规则」入口；列表顶部新增 `#sources-summary` 实时统计胶囊（招聘渠道数 / 已确认登录 / 已授权同步 / 累计导入条数）及有授权源时的「配置定时同步」快捷跳转；`refreshSources()` 并行同步最新 `state` 确保配置模型后「公众号招聘文章」立即切换为可导入态，优化来源表格列宽消除操作按钮换行；底部导入区重构为「公众号招聘文章 | 小程序招聘分享 | 批量导入岗位」三张等高对称卡片，彻底消除右下角空洞，并在存在检索线索时默认展开在线查询面板。
+4. **定时任务左右对称布局与流转缺陷修复**（`public/app.js`、`public/styles.css`）：将左栏重构为「我的计划（带份数徽标）+ 运行记录（自适应填充空态卡片）」上下组合，右栏编辑台将「任务名称 + 运行规则」收紧为双列并排，使左右两栏首屏同屏可见且底部齐平，彻底消除原左栏 550px 空白；修复首次空态访问后新增计划再返回页面时 `taskPlanId === ''` 未自动选中首份计划的缺陷；修复点击「去保存求职意向 / 管理或新建求职意向」（`#profile`）跳回岗位页时未切换 `jobTab` 导致编辑区隐藏的断链问题；消除单选求职意向时下方重复拼接同一串意向详情的冗余文案。
+5. **AI 模型状态同步与预设矩阵升级**（`public/app.js`、`public/styles.css`）：修复跨页或脚本保存启用模型后 `state.funnel` 陈旧导致顶部仍显示「尚未配置模型」的同步缺陷（`renderModels()` 并行拉取最新 `state` 局部刷新连接与授权卡）；重构为顶部双栏「当前连接与额度 | 隐私边界与评估授权」等高面板 + 底部「已保存的模型」（单模型通栏、多模型自动切换双列网格，使用中模型补充一键「编辑」入口，测试状态节点常驻 DOM 确保首次点击即时反馈「正在测试连接…」，空态展示主流协议标签与「添加首个 AI 模型」主引导）。
+6. **无简历零求职意向数据门禁（根治清空简历后残留幽灵意向）**（`desktop/workbench.mjs`、`public/app.js`）：扩充 `clearResumeParsed` 完整重置 `titles/cities/districts/regions/excluded/blockedTerms/remote/type/maxDegree/minMatch` 等全部求职意向与筛选字段；在 `resume/clear` 与 `resume/remove`（移除最后一份简历时）彻底清空全部 `profiles`，并在启动初始化增加 `!hasAnyResume()` 自动净化旧库残留；同时在后端 `effectiveProfile()`、`tasks.directions`、`websiteSearch`、`adapter/smart` 与前端 `hasSystemResume()`（`boardIntent` / `coverageSummary` / `loadJobs` / `setJobTab`）建立双向读取门禁，确保系统无任何简历存在时任何模块均无法获取求职意向与匹配条件数据。
+7. **本机 OCR 绝对路径兜底与全套验证**（`lib/resume-ocr.mjs`）：为 Windows 图片与扫描版 PDF 文字识别增加 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 绝对路径优先探测与 `-ExecutionPolicy Bypass` 保护，避免用户本机环境（如 Conda/自定义 Shell）裁剪 `PATH` 时触发 `ENOENT` 误报识别失败；`npm test` **104/104** 全部通过，桌面端离线 QA `workbench` 7 场景、`browser`、`restart` 全部通过。
+
+### V3.6（在线简历档案化重构、真实多格式简历解析修复与全站文案精简）
+1. **消除右半屏留白与双栏在线简历重构**：修复 `public/app.js` `renderMatchEditor()` 中 `<div class="stack">` 未闭合导致 `.setup-footer` 独占右列并撑出整屏空白的布局缺陷；将编辑区重构为「左栏在线简历档案（`1.58fr`）+ 右栏吸顶求职条件控制台（`1fr`）」。
+2. **候选人名片头与结构化时间线**：左栏顶部新增 `#resume-hero-card` 候选人名片头（姓氏徽标、姓名/性别/当前岗位标签、工作年限·学历·出生年月·现居地一行速览、教育背景摘要、电话/邮箱胶囊），低频编辑项收纳至 `.resume-private` 抽屉并支持输入实时联动名片头；技能区升级为 `#resume-skills` 横向技能胶囊墙 + 结构化原文；工作经历升级为带岗位徽章、部门/行业标签与加粗职责主题词的时间线卡片。
+3. **真实多格式简历解析精准修复**（`lib/profile-fields.mjs`、`lib/work-history.mjs`、`lib/resume-grid.mjs`、`lib/match.mjs`）：
+   - 兼容中文字段标签内部含不换行空格/全角空格（如 `姓\u00a0名：`、`手\u00a0机：`）及 HTML/表格管道符行内信息（如 `张伟 - 测试开发主管`、`30岁 | 本科`）；
+   - `headingGroups.summary` 纳入 `核心优势/个人亮点/核心竞争力` 并过滤已提取的冗余 `个人信息/基本信息` 补充章节；
+   - `rolePattern` 支持带括号修饰的兼任职务（如 `产品经理（兼方案经理）`），支持识别「机构+部门」合并列（如 `某商业银行软件研发中心`）；
+   - 新增 PDF 中文硬换行续行智能拼接（自动合并未以句末标点结尾的跨行职责、个人优势与跨行公司后缀），消除句子截断；
+   - `resumeGridText()` 支持「信息类别/详细内容」键值行与 `经历1/经历2/工作技能/自我评价` 类别行式 CSV/表格简历完整解析；
+   - 收紧 `sourceTerms()` 过滤口语长句与半截括号残片，扩充 `recognizedSkills` 主流产研与设计工具词库。
+4. **界面去冗余、文案精简与弹窗遮挡根治**：去除上传/手动模式下内外双层重复标题；上传框改为通栏紧凑横幅并搭配全宽折叠粘贴栏（`.intake-stack`），消除折叠态右侧拉伸留白与展开态右上角空洞；资料库搜索与筛选并入标题同行，空在线简历列表收敛为单行轻提示；看板「同步源状态 + AI 精排状态」合并为双列单行紧凑状态条 `.board-status-strip`；移除完成度已达 100% 时的冗余说教提示与冗余字段说明，无已选区县时默认折叠区县列表；修复批量选超 5 份文件时先弹右下角 `#toast` 再开 `<dialog>` 导致提示被毛玻璃遮罩压在底层的时序缺陷（超额提示改为模态框内顶置琥珀色警告条，并在 `showDialog()` 中自动收起底层残留 `#toast`、补齐 `dialog.batch` 样式类与列表内滚动）。
+5. **测试与 QA**：`npm test` **104/104** 全部通过；桌面端离线 QA `workbench` 7 场景、`browser`、`restart` 全绿通过。
+
 ### V3.5（全局业务流、交互体验与视觉配色体系审计升级）
 1. **全局视觉与配色重塑**：在保持原有页面骨架与全部 DOM ID/Class 契约不变的前提下，将浑浊偏黄灰绿底色升级为「森系翡翠 × 清透云白」桌面设计体系；引入细腻分层微阴影、毛玻璃吸顶栏、表单柔和聚焦光环；修复 `#dialog-toast.error` 误用黄色警告色的问题，改为明确的珊瑚红错误提示。
 2. **清除样式层叠冲突与图标漏登**：移除 `public/styles.css` 中重复冲突的 `.method-tabs` 与全局刺眼红底 `.button.danger` 覆盖规则；次级危险按钮采用柔和描边、模态框确认危险按钮采用高对比石榴红；在 `public/app.js` `icons` 字典补齐 `trash` 矢量图标。

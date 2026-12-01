@@ -84,3 +84,33 @@ test('Word 表格中的编号、分列岗位和每家公司的成果保持原顺
   assert.deepEqual(parsed.workHistory[0].achievements,['完成两次上线。']);
   assert.deepEqual(normalizeProfile(parsed).resumeIntent,['希望行业','企业服务','求职状态：可到岗']);
 });
+
+test('支持含空格中文字段标签、括号兼任岗位、核心优势与 PDF 断行职责合并', () => {
+  const resume = resumeFields([
+    '求 职 简 历',
+    '个人信息',
+    '姓\u00a0名：\n高示例',
+    '性\u00a0别：\n男',
+    '手\u00a0机：\n18200001234',
+    '居住地：西安雁塔区',
+    '核心优势',
+    '1. 复合型产品经理：具备多年信息化平台规划经验，熟练使用 Axure、墨刀、Visio 等工具，能独',
+    '立完成客户调研与需求转化；',
+    '工作经验',
+    '2024/6—2026/11：示例电气有限公司(西安办事处) （100人以上）',
+    '所属行业：电气信息化',
+    '研发部     产品经理（兼方案经理）',
+    '职责能力：',
+    '1. 产品规划：负责电站信息化平台建设；主导并参与 20+ 场客户调研，将复杂的能源业务场景转化为系统数',
+    '据流，独立输出 PRD 及产品原型；',
+  ].join('\n'), now);
+  assert.equal(resume.personName, '高示例');
+  assert.equal(resume.gender, '男');
+  assert.equal(resume.phone, '18200001234');
+  assert.equal(resume.workHistory[0].title, '产品经理（兼方案经理）');
+  assert.equal(resume.workHistory[0].department, '研发部');
+  assert.match(resume.workHistory[0].duties[0], /转化为系统数据流，独立输出 PRD 及产品原型/);
+  assert.match(resume.careerSummary, /能独立完成客户调研与需求转化/);
+  assert.ok(resume.skills.includes('Axure') && resume.skills.includes('Visio'));
+  assert.equal(resume.resumeSections.length, 0);
+});

@@ -46,6 +46,22 @@ test('CSV 和 TSV 按列导入且保留加引号的换行、逗号与空白列',
   assert.deepEqual([intent.period,intent.minSalary,intent.maxSalary],['year',200000,300000]);
   assert.deepEqual(intent.resumeIntent.slice(-3),['用工类型：全职','工作方式：混合办公','到岗时间：两周内']);
   assert.throws(()=>requireResume(extractResume(Buffer.from('商品,单价,数量\n铅笔,4,2'),'.csv')),/简历信息/);
+
+  const categoryCsv = [
+    '信息类别,详细内容',
+    '基本信息,王示例,23岁,大专学历',
+    '求职意向,短视频剪辑,兼职/全职,期望薪资5K-7K',
+    '工作技能,熟练使用剪映、PR，会写短视频脚本，网感好',
+    '经历1,2022年-2023年 某MCN机构 实习剪辑师，负责美妆账号视频剪辑，单条视频最高播放量20W',
+    '经历2,2021年 某婚庆公司 兼职摄影助理',
+    '自我评价,学习能力强',
+  ].join('\r\n');
+  const parsedCsv = requireResume(extractResume(Buffer.from(categoryCsv), '.csv'));
+  assert.deepEqual([parsedCsv.personName, parsedCsv.personalAge, parsedCsv.education], ['王示例', '23', 'associate']);
+  assert.deepEqual(parsedCsv.titles, ['短视频剪辑']);
+  assert.deepEqual([parsedCsv.minSalary, parsedCsv.maxSalary], [5000, 7000]);
+  assert.equal(parsedCsv.workHistory.length, 2);
+  assert.deepEqual([parsedCsv.workHistory[0].company, parsedCsv.workHistory[0].title], ['某MCN机构', '实习剪辑师']);
 });
 
 test('Markdown 和 HTML 表格保留同一经历内的职责成果及带链接的个人资料',()=>{

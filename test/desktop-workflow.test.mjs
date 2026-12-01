@@ -66,6 +66,8 @@ test('网站搜索入口按当前求职意向生成搜索链接',async t=>{
   t.after(()=>service.close());
   const {profile}=await service.request('state');
   await service.request('profile',{id:profile.id,titles:['产品经理'],cities:['西安'],matchBasis:'manual'});
+  assert.deepEqual((await service.request('state')).websiteSearch.queries,[],'系统无任何简历时不得返回求职意向检索线索');
+  await service.request('resume/save',{id:'manual-search',name:'在线简历',source:'manual',status:'complete',parsed:{titles:['产品经理'],cities:['西安'],matchBasis:'manual'}});
   const {websiteSearch}=await service.request('state');
   assert.equal(websiteSearch.configured,false);
   assert.equal(websiteSearch.queries.length,1);
@@ -90,7 +92,8 @@ test('配置在线搜索密钥后可在工作台查询岗位线索',async t=>{
   const service=workbenchService({path:':memory:',defaultRules:[site],sessions:{},notify(){}});
   t.after(()=>service.close());
   const {profile}=await service.request('state');
-  await service.request('profile',{id:profile.id,titles:['产品经理'],cities:['西安'],matchBasis:'manual'});
+  await service.request('resume/save',{id:'manual-portal',name:'在线简历',source:'manual',status:'complete',parsed:{titles:['产品经理'],cities:['西安'],matchBasis:'manual'}});
+  await service.request('profile',{id:profile.id,titles:['产品经理'],cities:['西安'],matchBasis:'manual',resumeIds:['manual-portal']});
   assert.equal((await service.request('state')).websiteSearch.configured,true);
   const results=await service.request('portal-search',{});
   assert.equal(results.length,1);
@@ -200,23 +203,32 @@ test('手工草稿简历不限数量，正式简历仍最多 5 份', async t=>{
 test('清空简历资料库时同步清除解析文本、完成度依据与方案关联', async t=>{
   const service=workbenchService({path:':memory:',defaultRules:[],sessions:{},notify(){}});
   t.after(()=>service.close());
-  await service.request('resume/save',{id:'r1',name:'简历1',size:1,parsed:{titles:['岗位1']}});
-  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r1'],resumeSource:'简历原文',workHistory:[{company:'保留公司',title:'分析师',duties:['报表']}]});
+  await service.request('resume/save',{id:'r1',name:'简历1',size:1,parsed:{titles:['产品经理','解决方案产品经理'],cities:['西安']}});
+  await service.request('profile',{...(await service.request('state')).profile,titles:['产品经理','解决方案产品经理'],cities:['西安'],resumeIds:['r1'],resumeSource:'简历原文',workHistory:[{company:'保留公司',title:'分析师',duties:['报表']}]});
   assert.equal((await service.request('state')).profile.resumeSource,'简历原文');
+  assert.equal((await service.request('tasks')).directions.filter(item=>item.eligible).length,1);
   assert.deepEqual(await service.request('resume/remove',{id:'r1'}),[]);
   const afterRemove=(await service.request('state')).profile;
   assert.deepEqual(afterRemove.resumeIds,[]);
   assert.equal(afterRemove.resumeSource,'');
-  assert.equal(afterRemove.workHistory[0]?.company,'保留公司');
-  await service.request('resume/save',{id:'r2',name:'简历2',size:2,parsed:{titles:['岗位2']}});
-  await service.request('profile',{...(await service.request('state')).profile,resumeIds:['r2'],resumeSource:'另一份原文'});
+  assert.deepEqual(afterRemove.titles,[]);
+  assert.deepEqual(afterRemove.cities,[]);
+  assert.deepEqual(afterRemove.workHistory,[]);
+  assert.deepEqual((await service.request('tasks')).directions,[]);
+  assert.deepEqual((await service.request('jobs?view=collected')).coverage.titles,[]);
+  await service.request('resume/save',{id:'r2',name:'简历2',size:2,parsed:{titles:['岗位2'],cities:['上海']}});
+  await service.request('profile',{...(await service.request('state')).profile,titles:['岗位2'],cities:['上海'],resumeIds:['r2'],resumeSource:'另一份原文'});
   assert.deepEqual(await service.request('resume/clear',{}),[]);
   const afterClear=(await service.request('state')).profile;
   assert.deepEqual(afterClear.resumeIds,[]);
   assert.equal(afterClear.resumeSource,'');
+  assert.deepEqual(afterClear.titles,[]);
+  assert.deepEqual(afterClear.cities,[]);
   assert.deepEqual(afterClear.workHistory,[]);
   assert.deepEqual(afterClear.skills,[]);
   assert.equal(afterClear.personName,'');
+  assert.deepEqual((await service.request('tasks')).directions,[]);
+  assert.deepEqual((await service.request('jobs?view=collected')).coverage.titles,[]);
   assert.deepEqual((await service.request('state')).resumes,[]);
   assert.deepEqual(await service.request('resume/clear',{}),[]);
   assert.equal((await service.request('state')).profile.resumeSource,'');
@@ -585,7 +597,8 @@ test('上传简历到条件保存、网页导入、模型精排及 Excel 跟进�
   const parsed=await service.request('resume?filename=resume.txt',resume.buffer);
   assert.equal(parsed.personName,'求职者甲');
   const current=(await service.request('state')).profile;
-  await service.request('profile',{...current,...parsed,titles:['产品经理'],cities:['西安'],years:5,matchBasis:'resume'});
+  await service.request('resume/save',{id:'r-flow',name:'resume.txt',size:resume.byteLength,sourceText:parsed.text,parsed:{...parsed,titles:['产品经理'],cities:['西安'],years:5,matchBasis:'resume'}});
+  await service.request('profile',{...current,...parsed,resumeSource:parsed.text,resumeIds:['r-flow'],titles:['产品经理'],cities:['西安'],years:5,matchBasis:'resume'});
   const clip=await service.request('clip/link',{id:source.id,url:role.url});
   service.saveClip({id:clip.id,rows:[{...role,index:0,title:'产品经理',salary:'11K–15K',experience:'3-5年',description:'负责需求分析。'}]});
   const config=await service.request('model/save',{provider:'deepseek',model:'deepseek-flash',key:'fixture-key'});
@@ -862,7 +875,8 @@ test('授权来源从任务入库到流式精排、两种投递入口及跨重�
     rmSync(path,{force:true}); rmdirSync(directory);
   });
   const {profile} = await service.request('state');
-  await service.request('profile',{id:profile.id,titles:[role.title],cities:[role.location]});
+  await service.request('resume/save',{id:'r-integration',name:'简历.txt',parsed:{titles:[role.title],cities:[role.location]}});
+  await service.request('profile',{id:profile.id,titles:[role.title],cities:[role.location],resumeIds:['r-integration']});
   await service.request('adapter/install',{...rule,feed:{url:url + '/api/jobs',
     fields:{title:'title',company:'company',location:'location',url:'url'}}});
   await service.request('ranking/consent',{allowed:true});
@@ -1056,4 +1070,65 @@ test('内置多渠道入口在首次运行即可核对、保存真实格式的�
   assert.equal(linked.rows[0].url,shareUrl.href);
   assert.equal(service.saveClip({id:linked.id,rows:[{...linked.rows[0],index:0}]}).added,1);
   assert.equal((await service.request('jobs?view=collected-all')).count,3);
+});
+
+test('智能接入支持无协议搜索网址反向识别参数与仅浏览模式，规则导入支持网址转换、AI 代码块与导出移除闭环', async t=>{
+  const exportDir = mkdtempSync(join(tmpdir(), 'career-adapter-export-'));
+  const exportedFile = join(exportDir, 'exported-rule.json');
+  const service = workbenchService({
+    path: ':memory:',
+    defaultRules: [rule],
+    sessions: { status: async () => '' },
+    dialog: { showSaveDialog: async () => ({ canceled: false, filePath: exportedFile }) },
+    notify() {},
+  });
+  t.after(async () => {
+    await service.close();
+    rmSync(exportDir, { recursive: true, force: true });
+  });
+
+  const smartSearch = await service.request('adapter/smart', {
+    url: 'careers.company-demo.cn/jobs/search?keyword=前端&city=上海',
+    name: '示例企业社招',
+  });
+  assert.equal(smartSearch.mode, 'authorized');
+  assert.equal(smartSearch.url, 'https://careers.company-demo.cn/jobs/search?keyword=%E5%89%8D%E7%AB%AF&city=%E4%B8%8A%E6%B5%B7');
+  assert.deepEqual(smartSearch.search, { url: 'https://careers.company-demo.cn/jobs/search', title: 'keyword', city: 'city' });
+  assert.doesNotMatch(smartSearch.dom.card, /data-opening/);
+
+  const browseOnly = await service.request('adapter/smart', {
+    url: 'talent.industry-demo.cn/positions',
+    mode: 'browse',
+  });
+  assert.equal(browseOnly.mode, 'browse');
+  assert.equal(browseOnly.permissionUrl, undefined);
+
+  const urlPreview = await service.request('adapter/preview', { text: 'careers.company-demo.cn/openings' });
+  assert.equal(urlPreview.autoGeneratedFromUrl, true);
+  assert.equal(urlPreview.items[0].valid, true);
+
+  const templateBlocked = await service.request('adapter/preview', {
+    text: JSON.stringify({ name: '模板测试', url: 'https://jobs.example.org/', domains: ['jobs.example.org'] }),
+  });
+  assert.equal(templateBlocked.items[0].valid, false);
+  assert.match(templateBlocked.items[0].error, /example\.org/);
+
+  const aiWrapped = '以下是为您生成的规则：\n```json\n{"名称":"西北装备人才网","模式":"authorized","网址":"https://hr.nw-equip.cn/jobs"}\n```';
+  const aiPreview = await service.request('adapter/preview', { text: aiWrapped });
+  assert.equal(aiPreview.items.length, 1);
+  assert.equal(aiPreview.items[0].valid, true);
+  assert.equal(aiPreview.items[0].rule.name, '西北装备人才网');
+
+  await service.request('adapter/install', { ...aiPreview.items[0].rule, confirmed: true });
+  const customList = await service.request('adapter/custom-list', {});
+  assert.equal(customList.length, 1);
+  assert.equal(customList[0].id, aiPreview.items[0].rule.id);
+
+  assert.equal(await service.request('adapter/export', { id: customList[0].id }), true);
+  const savedJson = JSON.parse(readFileSync(exportedFile, 'utf8'));
+  assert.equal(savedJson.name, '西北装备人才网');
+
+  await assert.rejects(service.request('adapter/remove', { id: rule.id }), /内置来源不支持移除/);
+  assert.equal(await service.request('adapter/remove', { id: customList[0].id }), true);
+  assert.equal((await service.request('adapter/custom-list', {})).length, 0);
 });

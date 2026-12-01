@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { openStore, zone } from '../lib/store.mjs';
 import { portals } from '../lib/sources.mjs';
-import { extractResume, requireResume } from '../lib/resume.mjs';
+import { extractResume, extractSheetRows, requireResume } from '../lib/resume.mjs';
 import { extractImageResume, resumeImageExtension } from '../lib/resume-ocr.mjs';
 import { createRanking } from '../lib/ranking.mjs';
 import { matchingTitles } from '../lib/match.mjs';
@@ -16,16 +16,61 @@ import { createModelSettings, maskedModelKey, modelLookupKey, sameModelDestinati
 import { parseArticle } from '../lib/article.mjs';
 import { startScheduler } from '../lib/scheduler.mjs';
 import { createSchedules } from '../lib/schedules.mjs';
-import { portalQueries, searchPortals } from '../lib/portal-search.mjs';
+import { buildDirectSearchUrl, portalQueries, searchPortals } from '../lib/portal-search.mjs';
 import { validateAdapter, completePageRows, detectVerification, extractPage, jobDetailUrl, mergePageRows, miniature, normalizedPageRows, pageJobKey, permitted, watchPageJson } from '../lib/adapter.mjs';
 import { xlsx } from '../lib/xlsx.mjs';
 import { webUrl } from '../lib/text.mjs';
 import adapterTemplate from '../config/adapter.template.json' with {type:'json'};
 
-const resumeParsedFields = ['personName','birthDate','residence','gender','personalAge','phone','email','socialAccounts',
-  'currentRole','educationDetails','education','skills','skillLines','capabilities','resumeAchievements','resumeIntent',
-  'resumeSections','workHistory','careerSummary','projectExperience','years','yearsSource','experienceDetails',
-  'minSalary','maxSalary','resumeSource'];
+const smartDefaultDetailPattern = '(?:job|position|recruit|career|opening|post|zw|gw)[\\w/-]*|/(?:jobs?|positions?|openings?|detail)/[^/?#]+';
+const smartDefaultDom = {
+  card: 'article, [role="listitem"], [class*="job-card"], [class*="job-item"], [class*="position-item"], [class*="post-item"], .joblist-item',
+  link: 'a[href]',
+  title: 'h1, h2, h3, [class*="job-title"], [class*="job-name"], [class*="position-name"], [class*="post-name"], [itemprop="title"]',
+  company: '[class*="company"], [class*="employer"], [itemprop="hiringOrganization"]',
+  location: '[class*="location"], [class*="city"], [class*="area"], [class*="workplace"], [itemprop="jobLocation"]',
+  salary: '[class*="salary"], [class*="pay"], [class*="wage"], [itemprop="baseSalary"]',
+  description: '[class*="job-desc"], [class*="description"], [class*="detail"], [class*="duty"], [itemprop="description"]',
+  next: 'a[rel="next"], [class*="pagination"] [class*="next"]:not([disabled]), button[aria-label*="下一页"]:not([disabled])',
+};
+
+function normalizeWebInput(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const direct = webUrl(raw);
+  if (direct) return direct;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && /^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#:]|$)/i.test(raw)) {
+    return webUrl('https://' + raw);
+  }
+  return '';
+}
+
+function inferSearchFromUrl(parsed) {
+  if (!parsed?.search) return null;
+  const titleCandidates = ['keyword', 'kw', 'q', 'query', 'key', 'positionName', 'title', 'search', 'wd', 'job', 'postName'];
+  const cityCandidates = ['city', 'location', 'area', 'cityName', 'workPlace', 'place', 'region'];
+  const params = [...parsed.searchParams.keys()];
+  const titleKey = titleCandidates.find((candidate) => params.some((param) => param.toLowerCase() === candidate.toLowerCase()));
+  const cityKey = cityCandidates.find((candidate) => params.some((param) => param.toLowerCase() === candidate.toLowerCase()));
+  if (!titleKey && !cityKey) return null;
+  const actualTitle = titleKey ? params.find((param) => param.toLowerCase() === titleKey.toLowerCase()) : undefined;
+  const actualCity = cityKey ? params.find((param) => param.toLowerCase() === cityKey.toLowerCase()) : undefined;
+  return {
+    url: parsed.origin + parsed.pathname,
+    ...(actualTitle ? { title: actualTitle } : {}),
+    ...(actualCity ? { city: actualCity } : {}),
+  };
+}
+
+const clearedProfileFields = {
+  personName: '', birthDate: '', residence: '', gender: '', personalAge: '', phone: '', email: '',
+  socialAccounts: [], currentRole: '', educationDetails: '', education: '', skills: [], skillLines: [],
+  capabilities: [], resumeAchievements: [], resumeIntent: [], resumeSections: [], workHistory: [],
+  careerSummary: '', projectExperience: '', years: null, yearsSource: '', experienceDetails: '',
+  resumeSource: '', titles: [], cities: [], districts: [], regions: [], excluded: [], blockedTerms: [],
+  remote: 'any', type: '', minSalary: 0, maxSalary: 0, currency: 'CNY', period: 'month',
+  maxDegree: '', minMatch: 0, showUncertain: false, matchBasis: 'resume', resumeIds: [],
+};
 
 function legacyResumeFingerprint(record) {
   const name = String(record?.name ?? '').toLowerCase().trim();
@@ -37,13 +82,24 @@ function resumeTime(record) {
   return Date.parse(record?.createdAt || record?.updatedAt || 0) || 0;
 }
 function clearResumeParsed(profile) {
-  const cleared = { ...profile };
-  for (const key of resumeParsedFields) cleared[key] = '';
-  return cleared;
+  return { ...profile, ...clearedProfileFields };
 }
 
 export function workbenchService({ path, openDatabase, sessions, dialog, notify, openExternal, defaultRules, presetRules = [], onBrowse, onHandover, modelRequest, vault }) {
   const store=openStore(path,openDatabase);
+  const hasAnyResume=()=>store.getSetting('resumeLibrary',[]).length>0 ||
+    store.getProfiles().some(item=>Boolean(String(item.resumeSource ?? '').trim()));
+  const effectiveProfile=()=>{
+    const active=store.activeProfile();
+    return hasAnyResume()?active:clearResumeParsed({...active,name:'我的求职方向'});
+  };
+  if(!hasAnyResume()){
+    const activeId=store.getSetting('profile');
+    for(const item of store.getProfiles()){
+      store.updateProfile(clearResumeParsed({...item,name:'我的求职方向',resumeIds:[]}));
+    }
+    if(activeId)store.selectProfile(activeId);
+  }
   const custom=()=>store.getSetting('adapters',[]).filter(rule=>rule.id!=='apac-remote-feed');
   const reload=()=>portals.splice(0,portals.length,...[...defaultRules,...custom()].map(validateAdapter));
   reload();
@@ -159,7 +215,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
   const portalName=id=>portals.find(rule=>rule.id===id)?.name || id;
   const sourceBaseId=rule=>rule ? (rule.baseId || (rule.id.startsWith('smart-') && defaultRules.some(item=>item.id===rule.id.slice(6)) ? rule.id.slice(6) : '')) : '';
   const sourceLabel=rule=>{ const base=sourceBaseId(rule); return base ? portalName(base) : rule.name; };
-  const searchSources=()=>portals.filter(rule=>!sourceBaseId(rule));
+  const searchSources=()=>portals.filter(rule=>!rule.importOnly && !sourceBaseId(rule));
   const searchKey=()=>String(process.env.CAREER_RADAR_BRAVE_SEARCH_KEY ?? '').trim();
   const accounts=async counts=>Promise.all(portals.map(async rule=>{
     const {id,name,url,domains,mode}=rule;
@@ -172,13 +228,16 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     const authorization=mode==='authorized' ? null : portals.find(item=>item.mode==='authorized' && sourceBaseId(item)===id);
     const authorizationId=mode==='authorized' ? id : authorization?.id || '';
     const revokeId=[mode==='authorized'?rule:authorization].filter(item=>item && !defaultRules.some(defaultRule=>defaultRule.id===item.id)).map(item=>item.id)[0] || '';
+    const isBuiltIn=defaultRules.some(item=>item.id===id);
+    const exportId=!isBuiltIn ? id : (derived && !defaultRules.some(item=>item.id===derived.id) ? derived.id : '');
+    const removeId=!isBuiltIn && !sourceBaseId(rule) ? id : '';
     return {id,name,url,domains,mode,state,confirmedAt:confirmedAt||null,canLogin,authenticated:automatic || Boolean(confirmedAt && !rule.loginCookie),
       windowOpen:openedSources.has(id),loginPending:openedSources.get(id)?.loginPending===true,
       canPasteLink:!rule.importOnly&&Boolean(rule.detailPattern),jobCount:(counts[id]||0)+(derived ? counts[derived.id]||0 : 0),
       startUrl:rule.startUrl||rule.url,search:rule.search||adapterTemplate.search,
       canSmartConnect:!rule.importOnly&&!rule.feed,
-      baseId:sourceBaseId(rule),authorizationId,authorized:mode==='authorized'||Boolean(authorization),revokeId,
-      article:rule.article===true,mini:Boolean(rule.parameters),importOnly:rule.importOnly===true,custom:!defaultRules.some(item=>item.id===id),
+      baseId:sourceBaseId(rule),authorizationId,authorized:mode==='authorized'||Boolean(authorization),revokeId,exportId,removeId,
+      article:rule.article===true,mini:Boolean(rule.parameters),importOnly:rule.importOnly===true,custom:!isBuiltIn,
       permissionUrl:rule.permissionUrl||''};
   }));
   const syncSources=()=>portals.filter(rule=>rule.mode==='authorized').map(rule=>({id:rule.id,name:sourceLabel(rule),ready:true}));
@@ -195,18 +254,23 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
     const saved=store.getSetting('board:preferences',{});
     return {...defaultBoardPreferences,...saved,aiExpanded:Boolean(saved.aiExpanded),setupDismissed:Boolean(saved.setupDismissed),filtersOpen:Boolean(saved.filtersOpen)};
   };
-  const state=()=>({workflowVersion:3,profiles:store.getProfiles(),profile:store.activeProfile(),zone,sources:store.getSources(),
-    lastSync:null,syncHistory:[],refreshing:false,lastBrowse:store.getSetting('browse:last',''),
-    portals:portals.filter(rule=>!rule.importOnly).map(({id,name,url})=>({id,name,url})),
-    sourceNames:Object.fromEntries(portals.map(rule=>[rule.id,sourceLabel(rule)])),
-    recommended:[],employers:store.getSetting('targetEmployers',[]),syncProgress:null,browserCapture:false,
-    jobImport:{titles:matchingTitles(store.activeProfile())},funnel:{configured:ranking.configured,provider:modelConfig.provider,
-      model:modelConfig.name,recipient:modelConfig.recipient,target:modelConfig.target,consent:ranking.configured&&store.getSetting(consentKey(),false),
-      usage:ai.usage(),cap:Number.isFinite(ai.limit)?ai.limit:0},
-    sourcePresets:presetRules.filter(preset=>!portals.some(rule=>rule.id===preset.id && rule.mode==='authorized'))
-      .map(({id,name})=>({id,name})),collection:collection(),
-    websiteSearch:{domestic:true,configured:Boolean(searchKey()),queries:portalQueries(store.activeProfile(),searchSources())},
-    boardPreferences:boardPreferences(),resumes:store.getSetting('resumeLibrary',[])});
+  const state=()=>{
+    const hasResumes=hasAnyResume();
+    const activeProfile=effectiveProfile();
+    const allProfiles=hasResumes?store.getProfiles():store.getProfiles().map(item=>clearResumeParsed({...item,name:'我的求职方向'}));
+    return {workflowVersion:3,profiles:allProfiles,profile:activeProfile,zone,sources:store.getSources(),
+      lastSync:null,syncHistory:[],refreshing:false,lastBrowse:store.getSetting('browse:last',''),
+      portals:searchSources().map(rule=>({id:rule.id,name:rule.name,url:rule.url,domain:rule.domains?.[0]||''})),
+      sourceNames:Object.fromEntries(portals.map(rule=>[rule.id,sourceLabel(rule)])),
+      recommended:[],employers:store.getSetting('targetEmployers',[]),syncProgress:null,browserCapture:false,
+      jobImport:{titles:hasResumes?matchingTitles(activeProfile):[]},funnel:{configured:ranking.configured,provider:modelConfig.provider,
+        model:modelConfig.name,recipient:modelConfig.recipient,target:modelConfig.target,consent:ranking.configured&&store.getSetting(consentKey(),false),
+        usage:ai.usage(),cap:Number.isFinite(ai.limit)?ai.limit:0},
+      sourcePresets:presetRules.filter(preset=>!portals.some(rule=>rule.id===preset.id && rule.mode==='authorized'))
+        .map(({id,name})=>({id,name})),collection:collection(),
+      websiteSearch:{domestic:true,configured:Boolean(searchKey()),queries:hasResumes?portalQueries(activeProfile,searchSources()):[]},
+      boardPreferences:boardPreferences(),resumes:store.getSetting('resumeLibrary',[])};
+  };
   let current;
   const drafts=new Map();
   async function confirmLogin(id) {
@@ -358,7 +422,7 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
   queueMicrotask(tick);
   async function request(endpoint,body) {
     const [name,qs]=endpoint.split('?'); const q=Object.fromEntries(new URLSearchParams(qs));
-    const profile=store.activeProfile();
+    const profile=effectiveProfile();
     switch(name) {
       case 'state':return state();
       case 'preferences:get': case 'preferences/get':return boardPreferences();
@@ -423,17 +487,26 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
         const items=store.getSetting('resumeLibrary',[]).filter(item=>item.id!==id);
         store.putSetting('resumeLibrary',items);
         const activeId=store.getSetting('profile');
-        for(const item of store.getProfiles().filter(profile=>(profile.resumeIds ?? []).includes(id))){
-          store.updateProfile({...item,resumeIds:(item.resumeIds ?? []).filter(value=>value!==id)});
+        if(!items.length){
+          for(const item of store.getProfiles()){
+            store.updateProfile(clearResumeParsed({...item,name:'我的求职方向',resumeIds:[]}));
+          }
+        } else {
+          for(const item of store.getProfiles().filter(entry=>(entry.resumeIds ?? []).includes(id))){
+            const nextIds=(item.resumeIds ?? []).filter(value=>value!==id);
+            const fallback=items.find(entry=>entry.id===nextIds[0]);
+            store.updateProfile(fallback?.parsed
+              ? {...clearResumeParsed(item),...fallback.parsed,id:item.id,name:item.name,resumeIds:nextIds}
+              : clearResumeParsed({...item,resumeIds:nextIds}));
+          }
         }
-        if(!items.length)for(const item of store.getProfiles())store.updateProfile({...item,resumeIds:[],resumeSource:''});
         store.selectProfile(activeId);
         return items;
       }
       case 'resume/clear':{
         store.putSetting('resumeLibrary',[]);
         const activeId=store.getSetting('profile');
-        for(const item of store.getProfiles())store.updateProfile(clearResumeParsed({...item,resumeIds:[]}));
+        for(const item of store.getProfiles())store.updateProfile(clearResumeParsed({...item,name:'我的求职方向',resumeIds:[]}));
         store.selectProfile(activeId);
         return [];
       }
@@ -454,7 +527,8 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
       case 'tasks':{
         const tasks=scheduler.list();
         schedules.progress(tasks);
-        return {...schedules.snapshot(),tasks,syncSources:syncSources(),parallel:scheduler.parallelInfo()};
+        const snap=schedules.snapshot();
+        return {...snap,directions:hasAnyResume()?snap.directions:[],tasks,syncSources:syncSources(),parallel:scheduler.parallelInfo()};
       }
       case 'portal-search':{
         const key=searchKey();
@@ -479,43 +553,211 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
       case 'collection':if(body)collectAll(profile); return collection();
       case 'adapter/smart':{
         const source=body?.id ? ruleFor(body.id) : null;
-        const base=webUrl(body?.startUrl || body?.url || source?.startUrl || source?.url);
-        if(!base) throw new Error('请选择招聘网站，或填写招聘网站首页网址。');
+        const base=normalizeWebInput(body?.startUrl || body?.url) || webUrl(source?.startUrl || source?.search?.url || source?.url);
+        if(!base) throw new Error('请选择招聘网站，或填写有效的招聘网址（例如 https://careers.company.cn/）。');
         const parsed=new URL(base);
         if(parsed.port) throw new Error('智能接入暂不支持带端口的网址。');
         const domain=parsed.hostname.toLowerCase().replace(/^www\./,'');
         const known=source || defaultRules.find(rule=>(rule.domains ?? []).some(item=>domain===item || domain.endsWith('.'+item)));
-        const search=source?.search ?? known?.search ?? adapterTemplate.search;
-        const profile=store.activeProfile();
+        const inferredSearch=inferSearchFromUrl(parsed);
+        const search=source?.search ?? known?.search ?? inferredSearch ?? adapterTemplate.search;
+        const activeProfile=effectiveProfile();
         const term=value=>String(value ?? '').trim().slice(0,120);
-        const title=term(body?.title ?? profile?.titles?.[0]);
-        const city=term(body?.city ?? profile?.cities?.[0]);
+        const title=term(body?.title ?? activeProfile?.titles?.[0]);
+        const city=term(body?.city ?? activeProfile?.cities?.[0]);
         const start=new URL(base);
         for(const [key,value] of [['title',title],['city',city]]) {
           const param=search?.[key];
-          if(param && value) start.searchParams.set(param,value);
+          if(param && value && !start.searchParams.has(param)) start.searchParams.set(param,value);
+          else if(param && value && (source || body?.title || body?.city)) start.searchParams.set(param,value);
         }
         const startUrl=start.href;
-        const permissionUrl=webUrl(body?.permissionUrl || source?.permissionUrl || parsed.origin+'/');
-        if(!permissionUrl) throw new Error('许可说明网址无效。');
+        const requestedMode=body?.mode==='browse'?'browse':'authorized';
+        const homeUrl=normalizeWebInput(body?.url) || webUrl(source?.url || parsed.origin+'/');
+        const permissionUrl=requestedMode==='authorized'
+          ? (normalizeWebInput(body?.permissionUrl) || webUrl(source?.permissionUrl || parsed.origin+'/'))
+          : (normalizeWebInput(body?.permissionUrl) || undefined);
+        if(requestedMode==='authorized' && !permissionUrl) throw new Error('许可说明网址无效。');
         const builtIn=Boolean(source && defaultRules.some(rule=>rule.id===source.id));
         const id=source ? (builtIn ? `smart-${source.id}` : source.id) :
           'site-'+domain.replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,42);
         const label=source ? (source.name.endsWith('（授权同步）') ? source.name : `${source.name}（授权同步）`) : domain;
+        const maxPages=Math.min(20,Math.max(1,Number.parseInt(body?.maxPages,10)||(source?.maxPages ?? 4)));
         const rule=validateAdapter({
-          id,name:term(body?.name || label).slice(0,80),mode:'authorized',
-          baseId:builtIn ? source.id : sourceBaseId(source),
-          url:webUrl(source?.url || parsed.origin+'/'),domains:source?.domains?.length ? source.domains : [domain],
-          permissionUrl,startUrl,
-          detailPattern:source?.detailPattern ?? known?.detailPattern ?? adapterTemplate.detailPattern,
-          detailQueryRequiredPath:source?.detailQueryRequiredPath,
-          detailPathIdentity:source?.detailPathIdentity,
-          search,maxPages:source?.maxPages ?? 4,
+          id,name:term(body?.name || label).slice(0,80),mode:requestedMode,
+          ...(builtIn || sourceBaseId(source) ? {baseId:builtIn ? source.id : sourceBaseId(source)} : {}),
+          url:homeUrl,domains:source?.domains?.length ? source.domains : [domain],
+          ...(permissionUrl ? {permissionUrl} : {}),startUrl,
+          detailPattern:source?.detailPattern ?? known?.detailPattern ?? smartDefaultDetailPattern,
+          ...(source?.detailQueryRequiredPath ? {detailQueryRequiredPath:source.detailQueryRequiredPath} : {}),
+          ...(source?.detailPathIdentity ? {detailPathIdentity:source.detailPathIdentity} : {}),
+          search,maxPages,
           verification:source?.verification ?? known?.verification ?? adapterTemplate.verification,
-          dom:{...adapterTemplate.dom,...(source?.dom ?? known?.dom ?? {})},
-          loginCookie:source?.loginCookie,loginUrl:source?.loginUrl,loginStatusUrl:source?.loginStatusUrl,
+          dom:{...smartDefaultDom,...(source?.dom ?? known?.dom ?? {})},
+          ...(source?.loginCookie ? {loginCookie:source.loginCookie} : {}),
+          ...(source?.loginUrl ? {loginUrl:source.loginUrl} : {}),
+          ...(source?.loginStatusUrl ? {loginStatusUrl:source.loginStatusUrl} : {}),
         });
         return rule;
+      }
+      case 'adapter/preview':{
+        const rawText=String(body?.text ?? '').replace(/^\uFEFF/,'').trim();
+        if(!rawText) throw new Error('请先选择规则文件，或粘贴规则内容 / 招聘网址。');
+        if(rawText.length>200000) throw new Error('规则内容过长，请控制在 200 KB 以内。');
+        const singleUrl=!rawText.startsWith('{') && !rawText.startsWith('[') && !rawText.includes('\n') ? normalizeWebInput(rawText) : '';
+        if(singleUrl) {
+          const generated=await request('adapter/smart',{url:singleUrl});
+          const existing=custom().some(r=>r.id===generated.id);
+          return {
+            autoGeneratedFromUrl:true,
+            items:[{
+              valid:true,error:'',updatingExisting:existing,rule:generated,
+              summary:{
+                id:generated.id,name:generated.name,mode:generated.mode,
+                domains:generated.domains,url:generated.url,startUrl:generated.startUrl||generated.url,
+                permissionUrl:generated.permissionUrl||'',maxPages:generated.maxPages||4,
+                extractionKind:'页面智能识别',
+              },
+            }],
+          };
+        }
+        const candidates=[];
+        for(const m of rawText.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+          if(m[1]?.trim()) candidates.push(m[1].trim());
+        }
+        if(rawText.startsWith('{') || rawText.startsWith('[')) candidates.unshift(rawText);
+        else {
+          const firstObj=rawText.indexOf('{'), lastObj=rawText.lastIndexOf('}');
+          const firstArr=rawText.indexOf('['), lastArr=rawText.lastIndexOf(']');
+          if(firstArr>=0 && lastArr>firstArr && (firstObj<0 || firstArr<firstObj)) candidates.push(rawText.slice(firstArr,lastArr+1));
+          else if(firstObj>=0 && lastObj>firstObj) candidates.push(rawText.slice(firstObj,lastObj+1));
+        }
+        let parsedJson=null;
+        for(const snippet of candidates) {
+          try { parsedJson=JSON.parse(snippet); break; } catch { /* Try next candidate */ }
+        }
+        if(!parsedJson || typeof parsedJson!=='object') {
+          throw new Error('未能识别规则格式。请选择有效的 .json 规则文件、粘贴 AI 生成的规则代码块，或直接切到「智能接入网站」粘贴网址。');
+        }
+        const rawList=Array.isArray(parsedJson) ? parsedJson : Array.isArray(parsedJson.rules) ? parsedJson.rules : [parsedJson];
+        if(!rawList.length || rawList.length>20) throw new Error('单次请导入 1 至 20 条来源规则。');
+        const items=rawList.map((entry,idx)=>{
+          if(!entry || typeof entry!=='object' || Array.isArray(entry)) {
+            return {valid:false,error:`第 ${idx+1} 项不是有效的规则对象。`,summary:{name:`规则 #${idx+1}`}};
+          }
+          const modeRaw=String(entry.mode ?? entry.模式 ?? 'authorized').trim().toLowerCase();
+          const mode=(modeRaw==='browse' || modeRaw==='仅浏览' || modeRaw==='手动') ? 'browse' : 'authorized';
+          const primaryUrl=normalizeWebInput(entry.url ?? entry.网址 ?? entry.首页 ?? entry.startUrl ?? entry.列表页);
+          const startUrl=normalizeWebInput(entry.startUrl ?? entry.列表页 ?? primaryUrl);
+          let hostDomain='';
+          try { if(primaryUrl) hostDomain=new URL(primaryUrl).hostname.toLowerCase().replace(/^www\./,''); } catch {}
+          const rawDomains=Array.isArray(entry.domains ?? entry.域名)
+            ? (entry.domains ?? entry.域名)
+            : typeof (entry.domains ?? entry.域名)==='string'
+              ? String(entry.domains ?? entry.域名).split(/[,，\s]+/).filter(Boolean)
+              : (hostDomain ? [hostDomain] : []);
+          const domains=rawDomains.map(d=>String(d).trim().toLowerCase().replace(/^https?:\/\//,'').replace(/\/.*$/,'').replace(/^www\./,'')).filter(Boolean);
+          let rawId=String(entry.id ?? entry.标识 ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^-|-$/g,'').slice(0,48);
+          if(!rawId && domains[0]) rawId='site-'+domains[0].replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,42);
+          if(defaultRules.some(r=>r.id===rawId) || portals.some(r=>r.id===rawId && r.domains.join()!==domains.join())) {
+            rawId=('custom-'+rawId).slice(0,48);
+          }
+          const name=String(entry.name ?? entry.名称 ?? domains[0] ?? `导入来源 ${idx+1}`).trim().slice(0,80);
+          const permissionUrl=mode==='authorized'
+            ? (normalizeWebInput(entry.permissionUrl ?? entry.许可说明 ?? primaryUrl) || '')
+            : (normalizeWebInput(entry.permissionUrl ?? entry.许可说明) || undefined);
+          const draft={
+            ...entry,
+            id:rawId,
+            name,
+            mode,
+            url:primaryUrl || (startUrl ? new URL(startUrl).origin+'/' : ''),
+            domains,
+            ...(startUrl ? {startUrl} : {}),
+            ...(permissionUrl ? {permissionUrl} : {}),
+            detailPattern:entry.detailPattern ?? smartDefaultDetailPattern,
+            dom:entry.network || entry.feed ? entry.dom : {...smartDefaultDom,...(entry.dom || {})},
+            maxPages:entry.maxPages ?? 4,
+          };
+          delete draft.名称; delete draft.网址; delete draft.首页; delete draft.列表页; delete draft.域名; delete draft.模式; delete draft.标识; delete draft.许可说明;
+          try {
+            const validated=validateAdapter(draft);
+            if(validated.domains.some(d=>d==='example.org' || d.endsWith('.example.org'))) {
+              return {
+                valid:false,
+                error:'当前内容仍为模板占位域名（example.org），请替换为真实的招聘网站地址后再导入。',
+                summary:{id:validated.id,name:validated.name,mode:validated.mode,domains:validated.domains,url:validated.url},
+              };
+            }
+            if(scheduler.list().some(t=>t.platformId===validated.id && !['done','cancelled'].includes(t.status))) {
+              return {
+                valid:false,
+                error:`来源「${validated.name}」当前有正在运行的任务，请先完成或取消任务后再更新。`,
+                summary:{id:validated.id,name:validated.name,mode:validated.mode,domains:validated.domains,url:validated.url},
+              };
+            }
+            const extractionKind=validated.network || validated.feed ? '授权数据接口 (API)' : entry.dom ? '自定义页面选择器' : '页面智能识别';
+            return {
+              valid:true,error:'',
+              updatingExisting:custom().some(r=>r.id===validated.id),
+              rule:validated,
+              summary:{
+                id:validated.id,name:validated.name,mode:validated.mode,
+                domains:validated.domains,url:validated.url,startUrl:validated.startUrl||validated.url,
+                permissionUrl:validated.permissionUrl||'',maxPages:validated.maxPages||4,extractionKind,
+              },
+            };
+          } catch (err) {
+            return {
+              valid:false,
+              error:err.message || '规则字段校验未通过，请检查网址与域名是否一致。',
+              summary:{id:rawId,name,mode,domains,url:draft.url||''},
+            };
+          }
+        });
+        return {autoGeneratedFromUrl:false,items};
+      }
+      case 'adapter/custom-list':{
+        return custom().map(rule=>({
+          id:rule.id,
+          name:rule.name,
+          mode:rule.mode,
+          url:rule.url,
+          startUrl:rule.startUrl || rule.url,
+          domains:rule.domains,
+          baseId:sourceBaseId(rule),
+          isBuiltInAuth:Boolean(sourceBaseId(rule)),
+          extractionKind:rule.network || rule.feed ? '接口直连' : '页面提取',
+        }));
+      }
+      case 'adapter/export':{
+        const list=custom();
+        const target=body?.all===true ? list : list.filter(r=>r.id===body?.id);
+        if(!target.length) throw new Error('没有找到可导出的自定义来源规则。');
+        const safeTitle=body?.all===true
+          ? '全部自定义招聘来源规则'
+          : String(target[0].name||target[0].id).replace(/[\\/:*?"<>|\s]+/g,'-').slice(0,40);
+        const result=await dialog.showSaveDialog({
+          defaultPath:`职途职达-${safeTitle}.json`,
+          filters:[{name:'JSON 规则包',extensions:['json']}],
+        });
+        if(result.canceled)return false;
+        const payload=target.length===1 ? target[0] : target;
+        await writeFile(result.filePath,JSON.stringify(payload,null,2)+'\n','utf8');
+        return true;
+      }
+      case 'adapter/remove':{
+        const id=String(body?.id ?? '');
+        if(!id || defaultRules.some(r=>r.id===id)) throw new Error('系统内置来源不支持移除。');
+        const target=custom().find(r=>r.id===id);
+        if(!target) throw new Error('找不到要移除的自定义来源。');
+        for(const task of scheduler.list().filter(t=>t.platformId===id && t.status!=='done')) scheduler.cancel(task.id);
+        const opened=openedSources.get(id);
+        if(opened && !opened.win.isDestroyed()) opened.win.close();
+        store.putSetting('adapters',custom().filter(r=>r.id!==id));
+        reload();
+        notify('tasks-updated');
+        return true;
       }
       case 'adapter/template':{
         const result=await dialog.showSaveDialog({defaultPath:'招聘来源规则模板.json',filters:[{name:'JSON',extensions:['json']}]});
@@ -661,7 +903,54 @@ export function workbenchService({ path, openDatabase, sessions, dialog, notify,
         if(!result)throw new Error('模型配置已变更，请重新测试。');
         return result;
       }
-      case 'jobs/import':return store.importJobBatch(body.text,{preview:body.preview===true});
+      case 'portal-links':{
+        const keyword=String(body?.keyword ?? profile?.titles?.[0] ?? '').trim().slice(0,80);
+        const city=String(body?.city ?? profile?.cities?.[0] ?? '').trim().slice(0,40);
+        return searchSources().map(source=>{
+          const domain=source.domains[0];
+          const terms=[city && `"${city}"`,keyword && `"${keyword}"`].filter(Boolean).join(' ');
+          const query=`site:${domain}${terms?' '+terms:''}`;
+          return {
+            id:source.id,name:source.name,url:source.url,query,
+            directUrl:buildDirectSearchUrl(source,keyword,city),
+            searchUrl:'https://cn.bing.com/search?'+new URLSearchParams({q:query}),
+          };
+        });
+      }
+      case 'jobs/import':{
+        const preview=body?.preview===true;
+        const acquisition={id:'batch-import',name:'批量导入',at:new Date().toISOString()};
+        const result=store.importJobBatch(body?.text,{preview,acquisition,selectedRows:body?.selectedRows});
+        if(!preview)onIngest(result);
+        return result;
+      }
+      case 'jobs/import-file':{
+        const rawBytes=body?.bytes;
+        const buffer=rawBytes instanceof ArrayBuffer ? Buffer.from(rawBytes)
+          : ArrayBuffer.isView(rawBytes) ? Buffer.from(rawBytes.buffer,rawBytes.byteOffset,rawBytes.byteLength)
+          : Array.isArray(rawBytes) ? Buffer.from(rawBytes) : null;
+        if(!buffer?.length || buffer.length>8*1024*1024) throw new Error('请选择 8 MB 以内的 Excel 或 CSV 文件。');
+        const ext=extname(String(body?.filename||'jobs.xlsx')).toLowerCase();
+        const tableRows=extractSheetRows(buffer,ext);
+        const preview=body?.preview!==false;
+        const acquisition={id:'batch-import',name:'批量导入',at:new Date().toISOString()};
+        const result=store.importJobBatch(tableRows,{preview,acquisition,selectedRows:body?.selectedRows});
+        if(!preview)onIngest(result);
+        return result;
+      }
+      case 'jobs/import-template':{
+        const result=await dialog.showSaveDialog({defaultPath:'职途职达岗位批量导入模板.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]});
+        if(result.canceled)return false;
+        const sampleSite=searchSources()[0];
+        const sampleHost=sampleSite?.domains?.[0] ? 'https://careers.company-example.cn/jobs/1001' : 'https://careers.company-example.cn/jobs/1001';
+        const templateRows=[
+          ['岗位名称','公司名称','工作地点','薪资待遇','职位链接','职位描述'],
+          ['高级产品经理','示例数字科技有限公司','西安高新区','18-25K·14薪',sampleHost,'负责B端产品规划、需求调研、原型设计与研发协同交付。'],
+          ['数据分析师','示例信息技术集团','上海浦东新区','15-22K','https://careers.company-example.cn/jobs/1002','负责核心业务指标建设、SQL分析建模与数据看板搭建。'],
+        ];
+        await writeFile(result.filePath,xlsx([{name:'岗位导入清单',rows:templateRows,widths:[22,26,16,18,44,54]}]));
+        return true;
+      }
       case 'manual':return store.manualJob(body);
       case 'jobs/details':{
         const updated=store.updateJobDetails(body.id,body);
